@@ -6,6 +6,8 @@
 - Length: runs of syllables that echo an earlier run, across words (rhyme_chains.py).
 - Position: end rhymes give each line a scheme letter; the rest are internal rhymes
   (rhyme_families.py).
+- Wordplay: homophones, mosaic rhymes (one word against several) and verbs rhymed
+  through their tense (rhyme_devices.py).
 - Time: every syllable remembers which earlier ones it answers, so the video can
   light them up together.
 """
@@ -21,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from rhyme_chains import Chain, Sound, find_chains, sound_of
+from rhyme_devices import Device, find_devices
 from rhyme_families import Syllable, Tail, Word, find_families
 from timing import add_syllable_times
 
@@ -50,6 +53,7 @@ VOWEL_NAMES = {"a": "a", "i": "i/e", "u": "o/u"}
 
 TOKEN_RE = re.compile(r"([A-Za-zÀ-ÿ0-9']+)|([^A-Za-zÀ-ÿ0-9']+)")
 VOWELS = set("aeiou")
+DEVICE_KINDS = ("homophone", "tense", "mosaic")  # rarest first: it wins when they overlap
 CHAIN_WINDOW = 4  # multisyllabic rhymes are only heard a few lines apart
 
 # Tagalog words whose final 'e' is pronounced (English loans drop it: 'game').
@@ -191,9 +195,9 @@ def _end_scheme(families: list[list[Tail]], line_count: int) -> list[str | None]
 
 
 def _link(
-    families: list[list[Tail]], chains: list[Chain]
+    families: list[list[Tail]], chains: list[Chain], devices: list[Device]
 ) -> tuple[list[list[Syllable]], dict[Syllable, set[Syllable]]]:
-    """Merge both kinds of rhyme into drawn phrases, and link syllables to what they answer."""
+    """Merge all kinds of rhyme into drawn phrases, and link syllables to what they answer."""
     runs: list[list[Syllable]] = []
     answers: dict[Syllable, set[Syllable]] = {}
     for family in families:
@@ -205,9 +209,10 @@ def _link(
                 for syl, earlier in zip(run, previous.syllables[: previous.length]):
                     answers.setdefault(syl, set()).add(earlier)
             previous = tail
-    for chain in chains:
-        runs += [chain.first, chain.second]
-        for syl, earlier in zip(chain.second, chain.first):
+    for pair in [*chains, *devices]:
+        runs += [pair.first, pair.second]
+        # One verb in two tenses may differ in length: line the endings up
+        for syl, earlier in zip(reversed(pair.second), reversed(pair.first)):
             answers.setdefault(syl, set()).add(earlier)
 
     # Runs that share a syllable become one phrase
@@ -239,7 +244,7 @@ def analyze_rhymes(payload: dict[str, Any], window_lines: int = 6) -> dict[str, 
                 separator = text if text in (" ", "-") else ","
                 continue
             syllables = [
-                {**syl, "rhyme_span": None, "color": None, "answers": []}
+                {**syl, "rhyme_span": None, "color": None, "answers": [], "device": None}
                 for syl in syllabify_word(text)
             ]
             spoken = [
@@ -256,7 +261,8 @@ def analyze_rhymes(payload: dict[str, Any], window_lines: int = 6) -> dict[str, 
 
     families = find_families(words_by_line, window_lines)
     chains = find_chains(words_by_line, texts, min(window_lines, CHAIN_WINDOW))
-    phrases, answers = _link(families, chains)
+    devices = find_devices(words_by_line, texts, families)
+    phrases, answers = _link(families, chains, devices)
 
     def entry(syl: Syllable) -> dict[str, Any]:
         return tokenized[syl.line][syl.token]["syllables"][syl.index]
@@ -269,6 +275,12 @@ def analyze_rhymes(payload: dict[str, Any], window_lines: int = 6) -> dict[str, 
             sounds.setdefault(sound, {})[texts[syl]] = None
     for syl, earlier in answers.items():
         entry(syl)["answers"] = sorted([s.line, s.token, s.index] for s in earlier)
+
+    for kind in reversed(DEVICE_KINDS):
+        for device in devices:
+            if device.kind == kind:
+                for syl in device.first + device.second:
+                    entry(syl)["device"] = kind
 
     scheme = _end_scheme(families, len(lines))
     out_lines = [
@@ -301,6 +313,16 @@ def analyze_rhymes(payload: dict[str, Any], window_lines: int = 6) -> dict[str, 
                     "phrases": [_phrase(c.first, texts), _phrase(c.second, texts)],
                 }
                 for c in chains
+            ],
+            "wordplay": [
+                {
+                    "kind": d.kind,
+                    "lines": [d.first[0].line + 1, d.second[0].line + 1],
+                    "phrases": [_phrase(d.first, texts), _phrase(d.second, texts)],
+                    "note": d.note,
+                    "lands_on": [d.second[-1].line, d.second[-1].token, d.second[-1].index],
+                }
+                for d in devices
             ],
             "sounds": [
                 {
@@ -344,6 +366,16 @@ def print_report(payload: dict[str, Any], limit: int = 24) -> None:
         first, second = m["phrases"]
         print(f"  {m['syllables']:2d} syllables, lines {m['lines'][0]} and {m['lines'][1]}")
         print(f"      {first}\n      {second}")
+    for kind, title in (
+        ("homophone", "Homophones (same sound, other words or a possible double meaning)"),
+        ("mosaic", "Mosaic rhymes (one word against several)"),
+        ("tense", "Tense rhymes (verbs rhymed through their conjugation)"),
+    ):
+        hits = [w for w in rhymes["wordplay"] if w["kind"] == kind]
+        print(f"\n{title}: {len(hits) or 'none'}")
+        for w in hits[:15]:
+            where = "-".join(str(n) for n in dict.fromkeys(w["lines"]))
+            print(f"  line {where:<6} {' ~ '.join(w['phrases'])}  ({w['note']})")
     print("\nPosition (end / internal)")
     for f in rhymes["families"]:
         print(f"  {f['end']:2d} / {f['internal']:<2d}  {', '.join(f['phrases'])}")

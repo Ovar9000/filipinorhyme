@@ -63,16 +63,24 @@ cuts by time in place of `--lines`.
 
 ## How it works
 
-- **Rhymes** are analyzed in four dimensions, and `analyze_rhymes.py` prints a report on each:
+- **Rhymes** are analyzed in five dimensions, and `analyze_rhymes.py` prints a report on each:
   - *Sound*: the hue is the vowel (a = warm, i/e = blue to violet, o/u = green) and the shade is
     the ending. Same color means a full rhyme, same hue means the vowels match.
   - *Length*: multisyllabic rhymes across words, such as "huwag kang matakot magkamali" and
     "huwag kang masyadong magmadali". Rare sounds count for more than the common "a".
   - *Position*: end rhymes form the A/B/C scheme; the others are internal rhymes.
+  - *Wordplay*: underlined in the video, with a legend that lights up as each one lands.
+    - Homophones (solid line): "tulang" / "'to lang", or a word with two meanings coming back in
+      another form, such as "suka" (vinegar) / "naisuka" (vomited).
+    - Mosaic rhymes (dashes): one word against several, such as "susmariya" / "bus, tamiya".
+    - Tense rhymes (dots): verbs in the same tense ("tutulungan, tutulugan, tututukan") or one
+      verb in two tenses ("madapa" / "madadapa").
   - *Time*: each syllable is linked to the earlier ones it answers, which drives the echo.
 
   Sounds follow Tagalog *tugma*: final consonants rhyme within their family (b, d, g, k, p, t or
   m, n, ng). English is matched by spelling, so English-heavy verses are less accurate.
+  Double meanings come from a short list of roots in `rhyme_devices.py`, and verb roots from
+  `tagalog_verbs.py`; add words there when a song uses one that is missing.
 - **Timing**: online lyrics only say when each line starts, and often belong to a release that
   starts seconds earlier or later than your audio. `align_lyrics.py` isolates the vocals with
   Demucs, then matches the text to them letter by letter. It lists any lines it is unsure

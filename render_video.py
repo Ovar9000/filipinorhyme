@@ -4,6 +4,7 @@ The lyrics are already written on the page. As each syllable is rapped, its rhym
 color sweeps over it, always in the middle of the screen, while finished lines roll
 up and the next ones roll in. When a syllable answers an earlier rhyme, the earlier
 one lights up at the same moment, and each finished line gets its end-rhyme letter.
+Wordplay is underlined, and the legend at the top lights up when it lands.
 
 `--reveal appear` hides the lyrics until they are rapped instead.
 
@@ -68,6 +69,16 @@ FONT_CANDIDATES = {
 }
 
 
+# Underline pattern and legend label of each kind of wordplay: (drawn px, gap px)
+WORDPLAY = {
+    "homophone": ((1, 0), "homophone"),
+    "mosaic": ((16, 8), "mosaic rhyme"),
+    "tense": ((5, 6), "tense rhyme"),
+}
+UNDERLINE = 5  # px thick
+LEGEND_SEC = 1.6  # how long a legend entry stays lit
+
+
 @dataclass
 class Piece:
     """A syllable (or punctuation mark) placed on a row."""
@@ -83,6 +94,7 @@ class Piece:
     word_start: bool = True
     word_end: bool = True
     span: int | None = None  # pieces with the same span form one rhyming phrase
+    device: str | None = None  # kind of wordplay it belongs to
     lead: float = 0.0  # gap to the left that the box covers, to join two words
     sweep: float = 0.2  # seconds the color takes to cross it
     answered: list[float] = field(default_factory=list)  # when later rhymes answer it
@@ -218,6 +230,7 @@ def _layout_line(
                     start=last_start,
                     color=syl.get("color"),
                     span=syl.get("rhyme_span"),
+                    device=syl.get("device"),
                     word_start=i == 0,
                     word_end=i == last,
                 )
@@ -238,11 +251,28 @@ def _join_phrases(row: list[Piece]) -> None:
         if mark.span is None and before.span is not None and before.span == after.span:
             # The hyphen inside 'pag-asa'
             mark.color, mark.span = before.color, before.span
+            mark.device = before.device if before.device == after.device else None
     for left, right in zip(row, row[1:]):
         if left.span is not None and left.span == right.span:
             left.round_right = right.round_left = False
             left.word_end = right.word_start = False
             right.lead = min(float(PAD), right.x - left.x - left.width)
+
+
+def _draw_pattern(
+    draw: ImageDraw.ImageDraw,
+    left: int,
+    right: int,
+    top: int,
+    pattern: tuple[int, int],
+    ink: tuple[int, int, int, int],
+    phase: int = 0,
+) -> None:
+    """A solid, dashed or dotted line. `phase` keeps it even across neighbouring syllables."""
+    on, off = pattern
+    for x in range(left, right):
+        if (x + phase) % (on + off) < on:
+            draw.line([x, top, x, top + UNDERLINE - 1], fill=ink)
 
 
 class Renderer:
@@ -270,7 +300,8 @@ class Renderer:
         add_syllable_times(raw_lines)
 
         self.width, self.height = (1080, 1920) if vertical else (1920, 1080)
-        self.header_h = 84 if vertical else 68
+        self.vertical = vertical
+        self.header_h = 124 if vertical else 68
         self.prewritten = reveal == "sweep"
         self.offset = offset
         self.dark = dark
@@ -289,6 +320,7 @@ class Renderer:
             self._place_portrait(image_path, vertical)
         self.rows: list[Row] = []
         self._build_rows(raw_lines)
+        self._build_legend(data)
         self.endings = [p for row in self.rows for p in row.pieces if p.ends_line and p.color]
 
         last_end = max(line.get("end_sec") or line["start_sec"] + TAIL_SEC for line in raw_lines)
@@ -313,7 +345,7 @@ class Renderer:
                 self.rows.append(
                     Row(
                         pieces=pieces,
-                        gap=14 if last else -2,
+                        gap=18 if last else 2,
                         start=pieces[0].start,
                         width=pieces[-1].x + pieces[-1].width,
                         scheme=raw["end_rhyme"] if last else None,
@@ -331,6 +363,45 @@ class Renderer:
                     answer = placed[line_idx, tok_idx, syl_idx]
                     for earlier in syl.get("answers", []):
                         placed[tuple(earlier)].answered.append(answer.start)
+        self.placed = placed
+
+    def _build_legend(self, data: dict[str, Any]) -> None:
+        """Legend entries for the wordplay in this song: (position, idle, lit, landing times)."""
+        self.legend: list[tuple[tuple[int, int], Image.Image, Image.Image, list[float]]] = []
+        times: dict[str, list[float]] = {}
+        for play in data.get("rhymes", {}).get("wordplay", []):
+            piece = self.placed[tuple(play["lands_on"])]
+            times.setdefault(play["kind"], []).append(piece.start)
+        font = _load_font(24, "bold")
+        entries = []
+        for kind, (pattern, label) in WORDPLAY.items():
+            if kind not in times:
+                continue
+            width = round(font.getlength(label)) + 78
+            idle, lit = (Image.new("RGBA", (width, 38), (*self.text_rgb, 0)) for _ in range(2))
+            ImageDraw.Draw(lit).rounded_rectangle([0, 0, width - 1, 37], 19, fill=self.text_rgb)
+            paper = (14, 15, 18) if self.dark else (255, 255, 255)
+            for img, ink in ((idle, self.text_rgb), (lit, paper)):
+                draw = ImageDraw.Draw(img)
+                _draw_pattern(draw, 14, 54, 17, pattern, (*ink, 255), phase=-14)
+                draw.text((64, 18), label, font=font, fill=(*ink, 255), anchor="lm")
+            entries.append((_with_alpha(idle, 0.5), lit, times[kind]))
+        if self.vertical:
+            x, y = self.left - 14, 74  # its own line, below the title
+        else:
+            x, y = self.width - 44 - sum(e[0].width + 8 for e in entries), 14
+        for idle, lit, landed in entries:
+            self.legend.append(((x, y), idle, lit, landed))
+            x += idle.width + 8
+
+    def _draw_legend(self, frame: Image.Image, t: float) -> None:
+        for pos, idle, lit, times in self.legend:
+            frame.paste(idle, pos, idle)
+            age = min((t - time for time in times if time <= t), default=LEGEND_SEC)
+            if age < LEGEND_SEC:
+                strength = min(1.0, age / 0.08, (LEGEND_SEC - age) / 0.5)
+                glow = _with_alpha(lit, strength)
+                frame.paste(glow, pos, glow)
 
     def _draw_background(self, data: dict[str, Any], dark: bool) -> Image.Image:
         bg = _make_radial_bg(
@@ -348,7 +419,7 @@ class Renderer:
         draw.rectangle([0, 0, self.width, self.header_h - 1], fill=bar)
         draw.line([0, self.header_h - 2, self.width, self.header_h - 2], fill=rule, width=2)
         draw.text(
-            (self.left, self.header_h // 2),
+            (self.left, 42 if self.vertical else self.header_h // 2),
             " - ".join(t for t in (data.get("artist"), data.get("track")) if t),
             font=_load_font(28, "bold"),
             fill=ink,
@@ -422,6 +493,16 @@ class Renderer:
                 (0, 0),
                 mask.resize(size, Image.Resampling.BOX),  # keeps joined edges seamless
             )
+            if piece.device:
+                _draw_pattern(
+                    ImageDraw.Draw(img),
+                    left + (3 if piece.round_left else 0),
+                    right - (3 if piece.round_right else 0),
+                    PAD + self.row_h - 2,
+                    WORDPLAY[piece.device][0],
+                    (*self.text_rgb, 255),
+                    phase=origin - PAD,
+                )
         fill = (14, 14, 16, 255) if boxed else (*self.text_rgb, 255)
         ImageDraw.Draw(img).text((PAD + frac, PAD + 8), piece.text, font=self.font, fill=fill)
         return img
@@ -657,6 +738,7 @@ class Renderer:
             rest = (0, self.bottom, self.width, self.height)
             frame.paste(self._background(t).crop(rest), rest)
         frame.paste(self.header, (0, 0))
+        self._draw_legend(frame, t)
         if self.portrait is not None:
             frame.paste(self.portrait, self.portrait_pos, self.portrait)
         return frame

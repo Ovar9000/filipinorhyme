@@ -7,6 +7,7 @@ from analyze_rhymes import analyze_rhymes, syllabify_word
 from get_audio import line_range_times, slice_lyrics_json
 from get_lyrics import MIN_MATCH, clean_line, match_score, rank_candidates
 from render_video import Renderer
+from tagalog_verbs import read_verb
 from timing import MAX_SYLLABLE_SEC, add_syllable_times
 
 
@@ -258,3 +259,65 @@ def test_untimed_lyrics_are_rejected():
     data = analyze_rhymes({"lines": [{"start_sec": None, "end_sec": None, "text": "isa"}]})
     with pytest.raises(ValueError, match="no timestamps"):
         Renderer(data)
+
+
+def wordplay(kind, *texts):
+    plays = analyze_rhymes(make_lyrics(*texts))["rhymes"]["wordplay"]
+    return [tuple(w["phrases"]) for w in plays if w["kind"] == kind]
+
+
+@pytest.mark.parametrize(
+    "word, root, aspect",
+    [
+        ("tutulungan", "tulong", "future"),
+        ("lumulutang", "lutang", "ongoing"),
+        ("nag-aalala", "alala", "ongoing"),
+        ("sinukat", "sukat", "done"),
+        ("hinaluan", "halo", "done"),
+        ("madapa", "dapa", "base"),
+        ("madadapa", "dapa", "future"),
+        ("susubukang", "subok", "future"),
+        ("darating", "dating", "future"),
+    ],
+)
+def test_verb_tense_is_read_from_affixes(word, root, aspect):
+    form = read_verb(word)
+    assert (form.root, form.aspect) == (root, aspect)
+
+
+@pytest.mark.parametrize(
+    "word", ["magulang", "umaga", "bituin", "hanggang", "nanay", "mataas", "malalaki", "walang"]
+)
+def test_other_words_are_not_read_as_verbs(word):
+    assert read_verb(word) is None
+
+
+def test_mosaic_rhymes_one_word_with_several():
+    assert ("hu-mak-bang", "hu-wag kang") in wordplay("mosaic", "humakbang", "huwag kang")
+    found = wordplay("mosaic", "laganap, susmariya", "kanilang bus, tamiya")
+    assert ("sus-ma-ri-ya", "bus ta-mi-ya") in found
+
+
+def test_homophones_split_words_differently():
+    assert ("tu-lang", "to lang") in wordplay("homophone", "walang tulang", "ganito lang")
+
+
+def test_two_meanings_of_one_root():
+    assert wordplay("homophone", "inumin ang suka", "hindi ko naisuka") == [("su-ka", "su-ka")]
+
+
+def test_repeats_contractions_and_derived_words_are_not_homophones():
+    assert not wordplay("homophone", "sabi sakin", "sabi sa 'kin")
+    assert not wordplay("homophone", "ang bayan", "ang kababayan")
+    assert not wordplay("homophone", "ang suka", "ang suka")
+
+
+def test_tense_rhymes():
+    same_tense = wordplay("tense", "tutulungan, tutulugan, tututukan")
+    assert same_tense == [("tu-tu-lu-ngan", "tu-tu-lu-gan"), ("tu-tu-lu-gan", "tu-tu-tu-kan")]
+    assert wordplay("tense", "hanggang madapa", "madadapa ka") == [("ma-da-pa", "ma-da-da-pa")]
+
+
+def test_legend_lists_only_the_wordplay_in_the_song():
+    assert len(Renderer(analyze_rhymes(make_lyrics("humakbang", "huwag kang"))).legend) == 1
+    assert Renderer(analyze_rhymes(make_lyrics("isa", "dalawa"))).legend == []
