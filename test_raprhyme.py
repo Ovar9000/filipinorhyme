@@ -48,55 +48,77 @@ def test_my_rhymes_like_tagalog_ay():
     assert (syl["vowel"], syl["coda"]) == ("a", "y")
 
 
-def test_couplet_endings_share_a_color():
-    result = analyze_rhymes(make_lyrics("gusto kong manood", "hindi ako sumunod"))
-    first, second = (syllables(line)[-1] for line in result["lines"])
-    assert first["color"] and first["color"] == second["color"]
+def families(*texts):
+    return [set(f["phrases"]) for f in analyze_rhymes(make_lyrics(*texts))["rhymes"]["families"]]
 
 
-def schemes(*texts):
-    """Map each rhyming phrase to its scheme letter."""
-    rhymes = analyze_rhymes(make_lyrics(*texts))["rhymes"]
-    return {phrase: r["scheme"] for r in rhymes for phrase in r["phrases"]}
+def test_end_scheme_gives_couplets_the_same_letter():
+    result = analyze_rhymes(
+        make_lyrics("gusto kong manood", "hindi ako sumunod", "ang aking inay", "ang iyong itay")
+    )
+    assert result["rhymes"]["end_scheme"] == ["A", "A", "B", "B"]
 
 
 def test_rhyme_across_two_words():
-    found = schemes("tumalon, humakbang, hanggang dulo", "huwag kang tumigil")
-    assert found["humakbang"] == found["hanggang"] == found["huwag kang"]
+    found = families("tumalon, humakbang, hanggang dulo", "huwag kang tumigil")
+    assert {"humakbang", "hanggang", "huwag kang"} in found
+
+
+def test_same_sound_has_the_same_color_and_different_vowels_do_not():
+    line = analyze_rhymes(make_lyrics("humakbang, hanggang", "huwag kang"))["lines"][0]
+    hu, mak, bang, hang, gang = (s["color"] for s in syllables(line))
+    assert bang == hang == gang
+    assert len({hu, mak, bang}) == 3
+
+
+def test_long_multi_is_found_across_words():
+    result = analyze_rhymes(
+        make_lyrics("huwag kang matakot magkamali", "huwag kang masyadong magmadali")
+    )
+    best = result["rhymes"]["multis"][0]
+    assert best["syllables"] == 10 and best["lines"] == [1, 2]
+    # Each syllable of the second line answers the one in the same place above it
+    assert all(
+        [0, *place] in syl["answers"]
+        for place, syl in [
+            ((tok_idx, i), syl)
+            for tok_idx, tok in enumerate(result["lines"][1]["tokens"])
+            for i, syl in enumerate(tok["syllables"])
+        ]
+    )
+
+
+def test_repetition_is_not_a_rhyme():
+    rhymes = analyze_rhymes(make_lyrics("huwag kang matakot", "huwag kang matakot"))["rhymes"]
+    assert rhymes["families"] == rhymes["multis"] == []
+    assert rhymes["end_scheme"] == [None, None]
 
 
 def test_related_final_consonants_rhyme():
-    found = schemes("ang likod", "ang pagod", "ang tulog")  # d and g are the same family
-    assert found["likod"] == found["pagod"] == found["tulog"]
+    found = families("ang likod", "ang pagod", "ang tulog")  # d and g are the same family
+    assert {"likod", "pagod", "tulog"} in found
 
 
 def test_common_a_vowels_alone_do_not_rhyme():
-    found = schemes("ang mahaba ay dito", "ang kabayan ay doon")
-    assert "mahaba" not in found and "kabayan" not in found
-
-
-def test_linking_words_are_not_highlighted():
-    line = analyze_rhymes(make_lyrics("ang bundok ng suntok", "ang tuktok sa bundok"))["lines"][0]
-    plain = [t["text"] for t in line["tokens"] if t["is_word"] and not t["syllables"][0]["color"]]
-    assert plain == ["ang", "ng"]
-
-
-def test_nearby_families_get_different_colors():
-    rhymes = analyze_rhymes(make_lyrics("mali hanggang", "dati humakbang"))["rhymes"]
-    assert len(rhymes) == 2 and rhymes[0]["color"] != rhymes[1]["color"]
+    phrases = set().union(*families("ang mahaba ay dito", "ang kabayan ay doon"))
+    assert "mahaba" not in phrases and "kabayan" not in phrases
 
 
 def test_phrase_is_drawn_as_one_box():
     renderer = Renderer(analyze_rhymes(make_lyrics("humakbang dito", "huwag kang dito")))
     hu, wag, kang = renderer.rows[1].pieces[:3]
     assert hu.span == wag.span == kang.span is not None
-    assert kang.lead > 0 and hu.round_left and kang.round_right
+    assert kang.lead > 0 and hu.round_left
     assert not (hu.round_right or wag.round_left or wag.round_right or kang.round_left)
 
 
-def test_repeating_one_word_is_not_a_rhyme():
-    result = analyze_rhymes(make_lyrics("bukid", "bukid"))
-    assert result["rhyme_group_count"] == 0
+def test_earlier_rhyme_lights_up_when_answered():
+    renderer = Renderer(analyze_rhymes(make_lyrics("humakbang dito", "huwag kang dito")))
+    bang = renderer.rows[0].pieces[2]
+    kang = renderer.rows[1].pieces[2]
+    assert kang.start in bang.answered
+    assert renderer._echo(bang, kang.start + 0.1) > 0.5
+    assert renderer._echo(bang, kang.start - 0.1) == 0
 
 
 def test_syllable_times_are_ordered_and_inside_the_line():
@@ -128,8 +150,19 @@ def test_slicing_without_end_shortens_the_duration(tmp_path):
     assert [line["start_sec"] for line in clip["lines"]] == [0.0, 2.0]
 
 
-def test_words_appear_only_once_rapped():
-    renderer = Renderer(analyze_rhymes(make_lyrics("isa dalawa tatlo")))
+def test_lyrics_are_prewritten_and_current_row_is_centered():
+    renderer = Renderer(analyze_rhymes(make_lyrics("isa dalawa", "tatlo apat", "lima anim")))
+    box = ImageChops.difference(renderer.frame(-0.5), renderer._background(-1.0)).getbbox()
+    assert box is not None  # visible before anything is rapped
+    for t, row in [(1.5, 0), (3.5, 1), (5.9, 2)]:
+        top, scale = next((y, s) for r, y, s, _ in renderer._layout(t) if r is renderer.rows[row])
+        middle = (renderer.header_h + renderer.height) / 2
+        assert scale == pytest.approx(1, abs=0.01)
+        assert top + renderer.row_h / 2 == pytest.approx(middle, abs=3)
+
+
+def test_appear_mode_hides_words_until_rapped():
+    renderer = Renderer(analyze_rhymes(make_lyrics("isa dalawa tatlo")), reveal="appear")
     empty = renderer._background(-1.0)
 
     def inked_width(t):

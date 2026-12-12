@@ -1,8 +1,9 @@
 # filipinorhyme
 
-Turns a Filipino rap verse into a rhyme-highlight video. Each syllable pops in as it is
-rapped, already colored by its rhyme, and finished lines roll up the screen like a live
-transcript. When a line's end rhyme lands, the words it rhymes with light up again.
+Turns a Filipino rap verse into a rhyme-highlight video. The lyrics are already written on the
+page, and as each syllable is rapped its rhyme color sweeps over it in the middle of the
+screen. When a syllable answers an earlier rhyme, both light up together, and every finished
+line gets its end-rhyme letter (A, A, B, B...).
 
 ## Setup
 
@@ -55,18 +56,23 @@ cuts by time in place of `--lines`.
 | `--vertical` | 1080x1920 for Reels, TikTok and Shorts |
 | `--theme dark` | Dark background |
 | `--image artist.png` | Portrait beside the lyrics, or below them when vertical |
-| `--reveal sweep` | Show all lyrics up front and sweep the highlight across them |
+| `--reveal appear` | Hide the lyrics until each word is rapped |
 | `--offset 0.2` | Shift lyrics later by 0.2 s (negative for earlier) |
 | `--font`, `--font-size` | Change the lyric font |
 | `--fps 30` | Faster render, less smooth (default 60) |
 
 ## How it works
 
-- **Rhymes**: phrases are compared, not just words, so "huwag kang" rhymes with "humakbang" and
-  "hanggang". Sounds follow Tagalog *tugma*: e/i and o/u count as the same vowel, and final
-  consonants rhyme within their family (b, d, g, k, p, t or m, n, ng). Everything that rhymes
-  gets one color, and `analyze_rhymes.py` prints the scheme (A, B, C...) with the phrases in
-  each. English is matched by spelling, so English-heavy verses are less accurate.
+- **Rhymes** are analyzed in four dimensions, and `analyze_rhymes.py` prints a report on each:
+  - *Sound*: the hue is the vowel (a = warm, i/e = blue to violet, o/u = green) and the shade is
+    the ending. Same color means a full rhyme, same hue means the vowels match.
+  - *Length*: multisyllabic rhymes across words, such as "huwag kang matakot magkamali" and
+    "huwag kang masyadong magmadali". Rare sounds count for more than the common "a".
+  - *Position*: end rhymes form the A/B/C scheme; the others are internal rhymes.
+  - *Time*: each syllable is linked to the earlier ones it answers, which drives the echo.
+
+  Sounds follow Tagalog *tugma*: final consonants rhyme within their family (b, d, g, k, p, t or
+  m, n, ng). English is matched by spelling, so English-heavy verses are less accurate.
 - **Timing**: online lyrics only say when each line starts, and often belong to a release that
   starts seconds earlier or later than your audio. `align_lyrics.py` isolates the vocals with
   Demucs, then matches the text to them letter by letter. It lists any lines it is unsure

@@ -1,7 +1,13 @@
-"""Step 3: Split lyrics into syllables, find the rhyme families and color them.
+"""Step 3: Analyze the rhymes of a verse in several dimensions at once.
 
-Each family of rhyming phrases gets one color, so the rhyme scheme can be read at
-a glance. See rhyme_families.py for how phrases are matched.
+- Sound: every rhyming syllable is colored by what it sounds like. The hue is the
+  vowel and the shade is the ending, so 'hang', 'gang' and 'kang' look identical,
+  'wag' looks related, and 'li' looks different.
+- Length: runs of syllables that echo an earlier run, across words (rhyme_chains.py).
+- Position: end rhymes give each line a scheme letter; the rest are internal rhymes
+  (rhyme_families.py).
+- Time: every syllable remembers which earlier ones it answers, so the video can
+  light them up together.
 """
 
 from __future__ import annotations
@@ -14,25 +20,37 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
+from rhyme_chains import Chain, Sound, find_chains, sound_of
 from rhyme_families import Syllable, Tail, Word, find_families
 from timing import add_syllable_times
 
-# Vivid colors that stay readable under black text and are easy to tell apart
-PALETTE = [
-    "#FACC15",  # yellow
-    "#38BDF8",  # sky blue
-    "#F472B6",  # pink
-    "#4ADE80",  # green
-    "#FB923C",  # orange
-    "#C084FC",  # purple
-    "#2DD4BF",  # teal
-    "#F87171",  # red
-    "#C5E84A",  # lime
-    "#818CF8",  # indigo
-]
+# One hue range per vowel, one shade per ending, all readable under black text:
+# a = warm, i/e = blue to violet, o/u = green.
+SOUND_COLORS = {
+    Sound("a", "open"): "#FACC15",  # yellow: wala, madapa
+    Sound("a", "nasal"): "#FB923C",  # orange: hanggang, alam
+    Sound("a", "stop"): "#F87171",  # coral: huwag, lahat
+    Sound("a", "glide"): "#F9A8D4",  # pink: buhay, araw
+    Sound("a", "liquid"): "#FCD9A0",  # cream: kasal
+    Sound("a", "hiss"): "#E8A15B",  # copper: gatas
+    Sound("i", "open"): "#38BDF8",  # sky: mali, sabi
+    Sound("i", "nasal"): "#A5A6FF",  # periwinkle: akin, aking
+    Sound("i", "stop"): "#C084FC",  # violet: langit, gamit
+    Sound("i", "glide"): "#93C5FD",  # pale blue: baliw
+    Sound("i", "liquid"): "#7DD3FC",  # light sky: baril
+    Sound("i", "hiss"): "#D8B4FE",  # lilac: labis
+    Sound("u", "open"): "#4ADE80",  # green: gusto, puso
+    Sound("u", "nasal"): "#C5E84A",  # lime: bulong, kahon
+    Sound("u", "stop"): "#2DD4BF",  # teal: takot, sunod
+    Sound("u", "glide"): "#99F6C8",  # mint: apoy
+    Sound("u", "liquid"): "#86D9A0",  # sage: pastol
+    Sound("u", "hiss"): "#5FD3D3",  # aqua: ayos
+}
+VOWEL_NAMES = {"a": "a", "i": "i/e", "u": "o/u"}
 
 TOKEN_RE = re.compile(r"([A-Za-zÀ-ÿ0-9']+)|([^A-Za-zÀ-ÿ0-9']+)")
 VOWELS = set("aeiou")
+CHAIN_WINDOW = 4  # multisyllabic rhymes are only heard a few lines apart
 
 # Tagalog words whose final 'e' is pronounced (English loans drop it: 'game').
 SPOKEN_FINAL_E = {
@@ -142,40 +160,6 @@ def _rgb(hex_color: str) -> tuple[int, int, int]:
     return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
 
 
-def _color_distance(a: str, b: str) -> float:
-    return sum((x - y) ** 2 for x, y in zip(_rgb(a), _rgb(b))) ** 0.5
-
-
-def _pick_colors(families: list[list[Tail]], window: int) -> list[str]:
-    """Give families that are on screen together clearly different colors."""
-    colors: dict[int, str] = {}
-    spans = [{t.line for t in family} for family in families]
-
-    def distance(i: int, j: int) -> int:
-        return min(abs(a - b) for a in spans[i] for b in spans[j])
-
-    # The biggest families choose first, so they get the most distinct colors
-    for i in sorted(range(len(families)), key=lambda i: -len(families[i])):
-        # Colors already used nearby, with how many lines away they are
-        nearby: dict[str, int] = {}
-        for j, color in colors.items():
-            gap = distance(i, j)
-            if gap <= window:
-                nearby[color] = min(gap, nearby.get(color, gap))
-        free = [c for c in PALETTE if c not in nearby]
-        if not nearby:
-            colors[i] = PALETTE[0]
-        elif free:
-            # Stay far from every nearby color, above all from those on the same lines
-            colors[i] = max(
-                free,
-                key=lambda c: min(_color_distance(c, n) * (1 + g / 4) for n, g in nearby.items()),
-            )
-        else:
-            colors[i] = max(PALETTE, key=lambda c: nearby[c])
-    return [colors[i] for i in range(len(families))]
-
-
 def _scheme_letter(index: int) -> str:
     """0 -> A, 25 -> Z, 26 -> AA."""
     letters = ""
@@ -186,11 +170,63 @@ def _scheme_letter(index: int) -> str:
     return letters
 
 
+def _phrase(run: list[Syllable], texts: dict[Syllable, str]) -> str:
+    """'hu-wag kang' from its syllables."""
+    out = texts[run[0]]
+    for before, syl in zip(run, run[1:]):
+        same_word = (before.line, before.token) == (syl.line, syl.token)
+        out += ("-" if same_word else " ") + texts[syl]
+    return out
+
+
+def _end_scheme(families: list[list[Tail]], line_count: int) -> list[str | None]:
+    """A letter per line: lines whose endings rhyme share one. None = no end rhyme."""
+    scheme: list[str | None] = [None] * line_count
+    groups = [[t.line for t in family if t.ends_line] for family in families]
+    groups = sorted((g for g in groups if len(g) >= 2), key=min)
+    for index, group in enumerate(groups):
+        for line in group:
+            scheme[line] = _scheme_letter(index)
+    return scheme
+
+
+def _link(
+    families: list[list[Tail]], chains: list[Chain]
+) -> tuple[list[list[Syllable]], dict[Syllable, set[Syllable]]]:
+    """Merge both kinds of rhyme into drawn phrases, and link syllables to what they answer."""
+    runs: list[list[Syllable]] = []
+    answers: dict[Syllable, set[Syllable]] = {}
+    for family in families:
+        previous: Tail | None = None
+        for tail in family:
+            run = tail.syllables[: tail.length]  # last syllable first
+            runs.append(run[::-1])
+            if previous is not None:
+                for syl, earlier in zip(run, previous.syllables[: previous.length]):
+                    answers.setdefault(syl, set()).add(earlier)
+            previous = tail
+    for chain in chains:
+        runs += [chain.first, chain.second]
+        for syl, earlier in zip(chain.second, chain.first):
+            answers.setdefault(syl, set()).add(earlier)
+
+    # Runs that share a syllable become one phrase
+    phrases: list[list[Syllable]] = []
+    for run in sorted(runs, key=lambda r: (r[0].line, r[0].token, r[0].index)):
+        if phrases and set(phrases[-1]) & set(run):
+            known = set(phrases[-1])
+            phrases[-1] += [s for s in run if s not in known]
+        else:
+            phrases.append(list(run))
+    return phrases, answers
+
+
 def analyze_rhymes(payload: dict[str, Any], window_lines: int = 6) -> dict[str, Any]:
-    """Add tokens with syllables and rhyme colors to every line, plus a rhyme summary."""
+    """Add syllables, colors and rhyme links to every line, plus a summary per dimension."""
     lines = payload.get("lines", [])
     tokenized: list[list[dict[str, Any]]] = []
     words_by_line: list[list[Word]] = []
+    texts: dict[Syllable, str] = {}
 
     for line_idx, line in enumerate(lines):
         tokens: list[dict[str, Any]] = []
@@ -203,19 +239,15 @@ def analyze_rhymes(payload: dict[str, Any], window_lines: int = 6) -> dict[str, 
                 separator = text if text in (" ", "-") else ","
                 continue
             syllables = [
-                {**syl, "rhyme_group": None, "rhyme_span": None, "color": None}
+                {**syl, "rhyme_span": None, "color": None, "answers": []}
                 for syl in syllabify_word(text)
             ]
-            words.append(
-                Word(
-                    text=_fold(text).strip("'"),
-                    syllables=[
-                        Syllable(line_idx, len(tokens), i, syl["vowel"], syl["coda"])
-                        for i, syl in enumerate(syllables)
-                    ],
-                    joined=separator,
-                )
-            )
+            spoken = [
+                Syllable(line_idx, len(tokens), i, syl["vowel"], syl["coda"])
+                for i, syl in enumerate(syllables)
+            ]
+            texts.update({s: syl["text"].lower() for s, syl in zip(spoken, syllables)})
+            words.append(Word(text=_fold(text).strip("'"), syllables=spoken, joined=separator))
             tokens.append({"text": text, "is_word": True, "syllables": syllables})
         if words:
             words[-1].ends_line = True
@@ -223,25 +255,65 @@ def analyze_rhymes(payload: dict[str, Any], window_lines: int = 6) -> dict[str, 
         words_by_line.append(words)
 
     families = find_families(words_by_line, window_lines)
-    summary = []
-    span = 0
-    for group, (family, color) in enumerate(zip(families, _pick_colors(families, window_lines))):
-        phrases: dict[str, None] = {}
-        for tail in family:
-            for syl in tail.syllables[: tail.length]:
-                target = tokenized[syl.line][syl.token]["syllables"][syl.index]
-                target.update(rhyme_group=group, rhyme_span=span, color=color)
-            span += 1
-            phrases[tail.label] = None
-        summary.append({"scheme": _scheme_letter(group), "color": color, "phrases": list(phrases)})
+    chains = find_chains(words_by_line, texts, min(window_lines, CHAIN_WINDOW))
+    phrases, answers = _link(families, chains)
 
-    out_lines = [{**line, "tokens": tokens} for line, tokens in zip(lines, tokenized)]
+    def entry(syl: Syllable) -> dict[str, Any]:
+        return tokenized[syl.line][syl.token]["syllables"][syl.index]
+
+    sounds: dict[Sound, dict[str, None]] = {}
+    for span, phrase in enumerate(phrases):
+        for syl in phrase:
+            sound = sound_of(syl)
+            entry(syl).update(rhyme_span=span, color=SOUND_COLORS[sound])
+            sounds.setdefault(sound, {})[texts[syl]] = None
+    for syl, earlier in answers.items():
+        entry(syl)["answers"] = sorted([s.line, s.token, s.index] for s in earlier)
+
+    scheme = _end_scheme(families, len(lines))
+    out_lines = [
+        {**line, "tokens": tokens, "end_rhyme": letter}
+        for line, tokens, letter in zip(lines, tokenized, scheme)
+    ]
     add_syllable_times(out_lines)
+
+    def labels(tails: list[Tail]) -> list[str]:
+        return list(dict.fromkeys(t.label for t in tails))
+
+    total = sum(len(tok["syllables"]) for tokens in tokenized for tok in tokens)
     return {
         **payload,
-        "rhyme_group_count": len(families),
-        "rhymes": summary,
-        "palette": PALETTE,
+        "rhymes": {
+            "end_scheme": scheme,
+            "families": [
+                {
+                    "phrases": labels(family),
+                    "end": sum(t.ends_line for t in family),
+                    "internal": sum(not t.ends_line for t in family),
+                }
+                for family in families
+            ],
+            "multis": [
+                {
+                    "syllables": len(c.first),
+                    "strength": round(c.bits, 1),
+                    "lines": [c.first[0].line + 1, c.second[0].line + 1],
+                    "phrases": [_phrase(c.first, texts), _phrase(c.second, texts)],
+                }
+                for c in chains
+            ],
+            "sounds": [
+                {
+                    "vowel": VOWEL_NAMES[sound.vowel],
+                    "ending": sound.ending,
+                    "color": color,
+                    "syllables": list(sounds[sound]),
+                }
+                for sound, color in SOUND_COLORS.items()
+                if sound in sounds
+            ],
+            "density": round(sum(len(p) for p in phrases) / total, 3) if total else 0.0,
+        },
         "lines": out_lines,
     }
 
@@ -251,24 +323,30 @@ def _hex_to_ansi_bg(hex_color: str, text: str) -> str:
     return f"\033[48;2;{r};{g};{b};30m{text}\033[0m"
 
 
-def print_preview(rhymes_payload: dict[str, Any], limit: int = 24) -> None:
-    for line in rhymes_payload.get("lines", [])[:limit]:
-        parts: list[str] = []
-        for tok in line.get("tokens", []):
-            if not tok.get("is_word"):
-                parts.append(tok["text"])
-            else:
-                for syl in tok.get("syllables", []):
-                    if syl.get("color"):
-                        parts.append(_hex_to_ansi_bg(syl["color"], syl["text"]))
-                    else:
-                        parts.append(syl["text"])
-        ts = line.get("start_sec")
-        prefix = f"{ts:6.2f}s | " if ts is not None else "        | "
-        print(prefix + "".join(parts))
-    print()
-    for rhyme in rhymes_payload.get("rhymes", []):
-        print(_hex_to_ansi_bg(rhyme["color"], f" {rhyme['scheme']} "), " / ".join(rhyme["phrases"]))
+def print_report(payload: dict[str, Any], limit: int = 24) -> None:
+    """Print the verse in color, then each dimension of its rhymes."""
+    rhymes = payload["rhymes"]
+    for line in payload["lines"][:limit]:
+        parts = [
+            _hex_to_ansi_bg(part["color"], part["text"]) if part.get("color") else part["text"]
+            for tok in line["tokens"]
+            for part in (tok["syllables"] or [tok])
+        ]
+        print(f" {line['end_rhyme'] or '-':>2} | " + "".join(parts))
+
+    print(f"\nRhyme density: {rhymes['density']:.0%} of syllables")
+    print("\nSound (hue = vowel, shade = ending)")
+    for s in rhymes["sounds"]:
+        swatch = _hex_to_ansi_bg(s["color"], "    ")
+        print(f"  {swatch} {s['vowel']:<3} {s['ending']:<6} {', '.join(s['syllables'][:12])}")
+    print("\nLength (multisyllabic rhymes, strongest first)")
+    for m in rhymes["multis"][:15]:
+        first, second = m["phrases"]
+        print(f"  {m['syllables']:2d} syllables, lines {m['lines'][0]} and {m['lines'][1]}")
+        print(f"      {first}\n      {second}")
+    print("\nPosition (end / internal)")
+    for f in rhymes["families"]:
+        print(f"  {f['end']:2d} / {f['internal']:<2d}  {', '.join(f['phrases'])}")
 
 
 def main() -> int:
@@ -291,10 +369,10 @@ def main() -> int:
     out_path = args.out or args.lyrics_json.with_name(f"{args.lyrics_json.stem}_rhymes.json")
     out_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    print(f"Detected {result['rhyme_group_count']} rhyme families -> {out_path}")
     if args.preview > 0:
+        print_report(result, limit=args.preview)
         print()
-        print_preview(result, limit=args.preview)
+    print(f"Saved rhyme analysis -> {out_path}")
     return 0
 
 
