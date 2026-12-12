@@ -36,6 +36,7 @@ def syllables(line):
         ("babae", ["ba", "ba", "e"]),
         ("baby", ["ba", "by"]),
         ("my", ["my"]),
+        ("ako'y", ["a", "ko'y"]),
     ],
 )
 def test_syllabify(word, expected):
@@ -51,6 +52,46 @@ def test_couplet_endings_share_a_color():
     result = analyze_rhymes(make_lyrics("gusto kong manood", "hindi ako sumunod"))
     first, second = (syllables(line)[-1] for line in result["lines"])
     assert first["color"] and first["color"] == second["color"]
+
+
+def schemes(*texts):
+    """Map each rhyming phrase to its scheme letter."""
+    rhymes = analyze_rhymes(make_lyrics(*texts))["rhymes"]
+    return {phrase: r["scheme"] for r in rhymes for phrase in r["phrases"]}
+
+
+def test_rhyme_across_two_words():
+    found = schemes("tumalon, humakbang, hanggang dulo", "huwag kang tumigil")
+    assert found["humakbang"] == found["hanggang"] == found["huwag kang"]
+
+
+def test_related_final_consonants_rhyme():
+    found = schemes("ang likod", "ang pagod", "ang tulog")  # d and g are the same family
+    assert found["likod"] == found["pagod"] == found["tulog"]
+
+
+def test_common_a_vowels_alone_do_not_rhyme():
+    found = schemes("ang mahaba ay dito", "ang kabayan ay doon")
+    assert "mahaba" not in found and "kabayan" not in found
+
+
+def test_linking_words_are_not_highlighted():
+    line = analyze_rhymes(make_lyrics("ang bundok ng suntok", "ang tuktok sa bundok"))["lines"][0]
+    plain = [t["text"] for t in line["tokens"] if t["is_word"] and not t["syllables"][0]["color"]]
+    assert plain == ["ang", "ng"]
+
+
+def test_nearby_families_get_different_colors():
+    rhymes = analyze_rhymes(make_lyrics("mali hanggang", "dati humakbang"))["rhymes"]
+    assert len(rhymes) == 2 and rhymes[0]["color"] != rhymes[1]["color"]
+
+
+def test_phrase_is_drawn_as_one_box():
+    renderer = Renderer(analyze_rhymes(make_lyrics("humakbang dito", "huwag kang dito")))
+    hu, wag, kang = renderer.rows[1].pieces[:3]
+    assert hu.span == wag.span == kang.span is not None
+    assert kang.lead > 0 and hu.round_left and kang.round_right
+    assert not (hu.round_right or wag.round_left or wag.round_right or kang.round_left)
 
 
 def test_repeating_one_word_is_not_a_rhyme():

@@ -1,8 +1,7 @@
-"""Step 3: Syllable-level Filipino/Tagalog & Taglish rhyme-scheme detector.
+"""Step 3: Split lyrics into syllables, find the rhyme families and color them.
 
-Splits words into syllables, detects multi-syllable chains (2-3 syllable multis)
-and strong single-syllable rhymes within a sliding bar window, and assigns
-Highlighted-style colors per syllable.
+Each family of rhyming phrases gets one color, so the rhyme scheme can be read at
+a glance. See rhyme_families.py for how phrases are matched.
 """
 
 from __future__ import annotations
@@ -12,36 +11,25 @@ import json
 import re
 import sys
 import unicodedata
-from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from rhyme_families import Syllable, Tail, Word, find_families
 from timing import add_syllable_times
 
-# Highlighted-inspired vivid/pastel palette (black text on colored boxes)
+# Vivid colors that stay readable under black text and are easy to tell apart
 PALETTE = [
-    "#A6E22E",  # lime green
+    "#FACC15",  # yellow
     "#38BDF8",  # sky blue
+    "#F472B6",  # pink
+    "#4ADE80",  # green
     "#FB923C",  # orange
     "#C084FC",  # purple
-    "#F472B6",  # pink
-    "#FACC15",  # yellow
     "#2DD4BF",  # teal
-    "#F87171",  # coral red
+    "#F87171",  # red
+    "#C5E84A",  # lime
     "#818CF8",  # indigo
-    "#4ADE80",  # mint green
-    "#FBBF24",  # amber
-    "#60A5FA",  # blue
 ]
-
-STOPWORDS = {
-    "na", "ng", "nang", "sa", "ang", "mga", "si", "ni", "ko", "mo", "ka", "ba",
-    "pa", "bang", "kang", "pang", "tong", "yong", "ay", "at", "o", "kay", "din",
-    "rin", "daw", "raw", "lang", "man", "yan", "yon", "to",
-    "the", "a", "an", "in", "on", "of", "and", "is", "it", "for",
-    "my", "me", "you", "your", "i", "im", "i'm", "we", "he", "she", "they",
-    "ah", "eh", "oh", "uh", "ya", "yo",
-}
 
 TOKEN_RE = re.compile(r"([A-Za-zÀ-ÿ0-9']+)|([^A-Za-zÀ-ÿ0-9']+)")
 VOWELS = set("aeiou")
@@ -53,9 +41,6 @@ SPOKEN_FINAL_E = {
 }
 # Tagalog 'oo' is two syllables ('ma-no-od'); English 'oo' is one ('good').
 TAGALOG_OO_RE = re.compile(r"nood|loob|poot|poon|totoo|^[nrd]oon|^oo$|^oo'")
-
-# How many lines apart two line endings may be and still count as a couplet
-END_RHYME_REACH = 2
 
 
 def _fold(word: str) -> str:
@@ -88,6 +73,7 @@ def syllabify_word(word: str) -> list[dict[str, str]]:
             ch == "y"
             and i > 0
             and lower[i - 1] not in VOWELS
+            and lower[i - 1] != "'"  # "ako'y" ends in a glide, not a new syllable
             and (i + 1 == len(lower) or lower[i + 1] not in VOWELS)
         ):
             # A word whose only vowel is a final 'y' sounds like Tagalog '-ay'
@@ -160,181 +146,101 @@ def _color_distance(a: str, b: str) -> float:
     return sum((x - y) ** 2 for x, y in zip(_rgb(a), _rgb(b))) ** 0.5
 
 
-def _pick_colors(groups: list[list[dict[str, Any]]], window_lines: int) -> list[str]:
-    """Color groups so that rhymes on screen together are easy to tell apart."""
-    colors: list[str] = []
-    last_line: list[int] = []
-    for grp in groups:
-        first = grp[0]["line_idx"]
-        # Colors of earlier groups that are still nearby, with their latest line
+def _pick_colors(families: list[list[Tail]], window: int) -> list[str]:
+    """Give families that are on screen together clearly different colors."""
+    colors: dict[int, str] = {}
+    spans = [{t.line for t in family} for family in families]
+
+    def distance(i: int, j: int) -> int:
+        return min(abs(a - b) for a in spans[i] for b in spans[j])
+
+    # The biggest families choose first, so they get the most distinct colors
+    for i in sorted(range(len(families)), key=lambda i: -len(families[i])):
+        # Colors already used nearby, with how many lines away they are
         nearby: dict[str, int] = {}
-        for color, last in zip(colors, last_line):
-            if last >= first - window_lines:
-                nearby[color] = max(last, nearby.get(color, last))
+        for j, color in colors.items():
+            gap = distance(i, j)
+            if gap <= window:
+                nearby[color] = min(gap, nearby.get(color, gap))
         free = [c for c in PALETTE if c not in nearby]
         if not nearby:
-            color = PALETTE[0]
+            colors[i] = PALETTE[0]
         elif free:
-            color = max(free, key=lambda c: min(_color_distance(c, n) for n in nearby))
+            # Stay far from every nearby color, above all from those on the same lines
+            colors[i] = max(
+                free,
+                key=lambda c: min(_color_distance(c, n) * (1 + g / 4) for n, g in nearby.items()),
+            )
         else:
-            color = min(PALETTE, key=lambda c: nearby[c])
-        colors.append(color)
-        last_line.append(grp[-1]["line_idx"])
-    return colors
+            colors[i] = max(PALETTE, key=lambda c: nearby[c])
+    return [colors[i] for i in range(len(families))]
 
 
-def analyze_rhymes(
-    payload: dict[str, Any],
-    window_lines: int = 6,
-) -> dict[str, Any]:
-    """Detect syllable-level multi-rhymes and end rhymes across lines."""
+def _scheme_letter(index: int) -> str:
+    """0 -> A, 25 -> Z, 26 -> AA."""
+    letters = ""
+    index += 1
+    while index:
+        index, rest = divmod(index - 1, 26)
+        letters = chr(65 + rest) + letters
+    return letters
+
+
+def analyze_rhymes(payload: dict[str, Any], window_lines: int = 6) -> dict[str, Any]:
+    """Add tokens with syllables and rhyme colors to every line, plus a rhyme summary."""
     lines = payload.get("lines", [])
-
-    tokenized_lines: list[list[dict[str, Any]]] = []
-    # Flat list of syllable occurrences eligible for rhyme matching
-    syl_occs: list[dict[str, Any]] = []
+    tokenized: list[list[dict[str, Any]]] = []
+    words_by_line: list[list[Word]] = []
 
     for line_idx, line in enumerate(lines):
-        text = line.get("text", "")
         tokens: list[dict[str, Any]] = []
-        raw_parts = list(TOKEN_RE.finditer(text))
-        word_positions = [i for i, m in enumerate(raw_parts) if m.group(1)]
-        last_word_pos = word_positions[-1] if word_positions else -1
-
-        for pos, match in enumerate(raw_parts):
-            word_part = match.group(1)
-            punct_part = match.group(2)
-            if punct_part is not None:
-                tokens.append({"text": punct_part, "is_word": False, "syllables": []})
+        words: list[Word] = []
+        separator = ""
+        for match in TOKEN_RE.finditer(line.get("text", "")):
+            text = match.group()
+            if match.group(1) is None:
+                tokens.append({"text": text, "is_word": False, "syllables": []})
+                separator = text if text in (" ", "-") else ","
                 continue
-
-            clean = word_part.lower().strip("'")
-            is_line_end = pos == last_word_pos
-            syls = syllabify_word(word_part)
-            syl_dicts = [
-                {
-                    "text": s["text"],
-                    "vowel": s["vowel"],
-                    "coda": s["coda"],
-                    "rhyme_group": None,
-                    "color": None,
-                }
-                for s in syls
+            syllables = [
+                {**syl, "rhyme_group": None, "rhyme_span": None, "color": None}
+                for syl in syllabify_word(text)
             ]
-            tok_idx = len(tokens)
-            tokens.append({"text": word_part, "is_word": True, "syllables": syl_dicts})
+            words.append(
+                Word(
+                    text=_fold(text).strip("'"),
+                    syllables=[
+                        Syllable(line_idx, len(tokens), i, syl["vowel"], syl["coda"])
+                        for i, syl in enumerate(syllables)
+                    ],
+                    joined=separator,
+                )
+            )
+            tokens.append({"text": text, "is_word": True, "syllables": syllables})
+        if words:
+            words[-1].ends_line = True
+        tokenized.append(tokens)
+        words_by_line.append(words)
 
-            is_stop = clean in STOPWORDS and not is_line_end
-            for s_idx, s in enumerate(syl_dicts):
-                if s["vowel"] and not is_stop:
-                    syl_occs.append(
-                        {
-                            "line_idx": line_idx,
-                            "tok_idx": tok_idx,
-                            "syl_idx": s_idx,
-                            "word": clean,
-                            "vowel": s["vowel"],
-                            "coda": s["coda"],
-                            "is_word_end": s_idx == len(syl_dicts) - 1,
-                            "is_line_end": is_line_end and s_idx == len(syl_dicts) - 1,
-                            "group": None,
-                        }
-                    )
-        tokenized_lines.append(tokens)
+    families = find_families(words_by_line, window_lines)
+    summary = []
+    span = 0
+    for group, (family, color) in enumerate(zip(families, _pick_colors(families, window_lines))):
+        phrases: dict[str, None] = {}
+        for tail in family:
+            for syl in tail.syllables[: tail.length]:
+                target = tokenized[syl.line][syl.token]["syllables"][syl.index]
+                target.update(rhyme_group=group, rhyme_span=span, color=color)
+            span += 1
+            phrases[tail.label] = None
+        summary.append({"scheme": _scheme_letter(group), "color": color, "phrases": list(phrases)})
 
-    groups: dict[int, list[dict[str, Any]]] = {}
-
-    def add_group(members: list[dict[str, Any]]) -> None:
-        group_id = len(groups)
-        groups[group_id] = members
-        for occ in members:
-            occ["group"] = group_id
-
-    def clusters(slices: list[list[dict[str, Any]]]) -> list[list[list[dict[str, Any]]]]:
-        """Split matching slices into runs with no gap over `window_lines`.
-
-        Runs that only repeat a single word are dropped: repetition is not rhyme.
-        """
-        slices = sorted(slices, key=lambda s: (s[0]["line_idx"], s[0]["tok_idx"], s[0]["syl_idx"]))
-        runs: list[list[list[dict[str, Any]]]] = []
-        for sl in slices:
-            if runs and sl[0]["line_idx"] - runs[-1][-1][0]["line_idx"] <= window_lines:
-                runs[-1].append(sl)
-            else:
-                runs.append([sl])
-        return [run for run in runs if len({s[0]["word"] for s in run}) >= 2]
-
-    word_syls: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
-    for occ in syl_occs:
-        word_syls[(occ["line_idx"], occ["tok_idx"])].append(occ)
-
-    # Passes 1-2: words whose last 3, then 2, syllables share the same vowels
-    # ('ma-ta-lo' / 'ma-sya-do'). Each syllable position gets its own group.
-    for n_syl in (3, 2):
-        tails: dict[tuple[str, ...], list[list[dict[str, Any]]]] = defaultdict(list)
-        for syls in word_syls.values():
-            tail = syls[-n_syl:]
-            if len(tail) == n_syl and all(o["group"] is None for o in tail):
-                tails[tuple(o["vowel"] for o in tail)].append(tail)
-        for slices in tails.values():
-            for run in clusters(slices):
-                for pos in range(n_syl):
-                    add_group([s[pos] for s in run])
-
-    # Pass 3: single syllables sharing vowel + coda ('-rap' / '-cap')
-    singles: dict[tuple[str, str], list[list[dict[str, Any]]]] = defaultdict(list)
-    for occ in syl_occs:
-        if occ["group"] is None and (occ["coda"] or occ["is_line_end"]):
-            singles[(occ["vowel"], occ["coda"])].append([occ])
-    for slices in singles.values():
-        for run in clusters(slices):
-            add_group([s[0] for s in run])
-
-    # Pass 4: the end rhyme of a couplet is the one listeners hear most, so give
-    # nearby line endings one color even if earlier passes separated them. Exact
-    # matches are merged; a leftover ending may also join on its vowel alone.
-    endings = [occ for occ in syl_occs if occ["is_line_end"]]
-    for i, occ in enumerate(endings):
-        near = [
-            prev
-            for prev in reversed(endings[:i])
-            if occ["line_idx"] - prev["line_idx"] <= END_RHYME_REACH
-            and prev["vowel"] == occ["vowel"]
-            and prev["word"] != occ["word"]
-        ]
-        exact = next((p for p in near if p["coda"] == occ["coda"]), None)
-        loose = next((p for p in near if None in (p["group"], occ["group"])), None)
-        match = exact or loose
-        if match is None or (match["group"] is not None and match["group"] == occ["group"]):
-            continue
-        members = [
-            o
-            for end in (match, occ)
-            for o in (groups.pop(end["group"]) if end["group"] is not None else [end])
-        ]
-        group_id = max(groups, default=-1) + 1
-        groups[group_id] = members
-        for o in members:
-            o["group"] = group_id
-
-    # Number groups by first appearance and color them
-    color_groups = [
-        sorted(g, key=lambda o: (o["line_idx"], o["tok_idx"], o["syl_idx"]))
-        for g in groups.values()
-    ]
-    color_groups.sort(key=lambda g: (g[0]["line_idx"], g[0]["tok_idx"], g[0]["syl_idx"]))
-    colors = _pick_colors(color_groups, window_lines)
-    for group_id, (grp, color) in enumerate(zip(color_groups, colors)):
-        for occ in grp:
-            syl = tokenized_lines[occ["line_idx"]][occ["tok_idx"]]["syllables"][occ["syl_idx"]]
-            syl["rhyme_group"] = group_id
-            syl["color"] = color
-
-    out_lines = [{**line, "tokens": tokens} for line, tokens in zip(lines, tokenized_lines)]
+    out_lines = [{**line, "tokens": tokens} for line, tokens in zip(lines, tokenized)]
     add_syllable_times(out_lines)
     return {
         **payload,
-        "rhyme_group_count": len(color_groups),
+        "rhyme_group_count": len(families),
+        "rhymes": summary,
         "palette": PALETTE,
         "lines": out_lines,
     }
@@ -360,11 +266,14 @@ def print_preview(rhymes_payload: dict[str, Any], limit: int = 24) -> None:
         ts = line.get("start_sec")
         prefix = f"{ts:6.2f}s | " if ts is not None else "        | "
         print(prefix + "".join(parts))
+    print()
+    for rhyme in rhymes_payload.get("rhymes", []):
+        print(_hex_to_ansi_bg(rhyme["color"], f" {rhyme['scheme']} "), " / ".join(rhyme["phrases"]))
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Step 3: Syllable-level Filipino rap rhyme detector."
+        description="Step 3: Find and color the rhyme families of a Filipino rap."
     )
     parser.add_argument("lyrics_json", type=Path, help="Path to Step 1 lyrics JSON")
     parser.add_argument("--window", type=int, default=6, help="Line window for rhyme grouping")
@@ -382,7 +291,7 @@ def main() -> int:
     out_path = args.out or args.lyrics_json.with_name(f"{args.lyrics_json.stem}_rhymes.json")
     out_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    print(f"Detected {result['rhyme_group_count']} syllable rhyme groups -> {out_path}")
+    print(f"Detected {result['rhyme_group_count']} rhyme families -> {out_path}")
     if args.preview > 0:
         print()
         print_preview(result, limit=args.preview)

@@ -80,6 +80,8 @@ class Piece:
     round_right: bool = True
     word_start: bool = True
     word_end: bool = True
+    span: int | None = None  # pieces with the same span form one rhyming phrase
+    lead: float = 0.0  # gap to the left that the box covers, to join two words
     sprite: Image.Image | None = None
     glow: Image.Image | None = None
 
@@ -201,9 +203,7 @@ def _layout_line(
                         start=last_start,
                         color=syl.get("color"),
                         group=syl.get("rhyme_group"),
-                        # Touching boxes inside a word form one pill
-                        round_left=i == 0 or not syllables[i - 1].get("color"),
-                        round_right=i == last or not syllables[i + 1].get("color"),
+                        span=syl.get("rhyme_span"),
                         word_start=i == 0,
                         word_end=i == last,
                     )
@@ -212,7 +212,22 @@ def _layout_line(
     sung = [p for p in rows[-1] if p.group is not None or p.text.strip(".,!?;:)\"' ")]
     if sung:
         sung[-1].ends_line = True
+    for row in rows:
+        _join_phrases(row)
     return rows
+
+
+def _join_phrases(row: list[Piece]) -> None:
+    """Draw each rhyming phrase as one continuous box, even across words."""
+    for before, mark, after in zip(row, row[1:], row[2:]):
+        if mark.span is None and before.span is not None and before.span == after.span:
+            # The hyphen inside 'pag-asa'
+            mark.color, mark.group, mark.span = before.color, before.group, before.span
+    for left, right in zip(row, row[1:]):
+        if left.span is not None and left.span == right.span:
+            left.round_right = right.round_left = False
+            left.word_end = right.word_start = False
+            right.lead = min(float(PAD), right.x - left.x - left.width)
 
 
 class Renderer:
@@ -282,6 +297,7 @@ class Renderer:
                     gap = 14 if i + 1 == len(wrapped) else -2
                     self.rows.append(Row(pieces=pieces, gap=gap, start=pieces[0].start))
         self.plain_rows: list[Image.Image] = []
+        self.phrases: dict[int, tuple[int, Piece]] = {}
         if reveal == "sweep":
             for row in self.rows:
                 plain = self._blank(row)
@@ -355,7 +371,7 @@ class Renderer:
             # Snap edges to whole pixels so neighbouring boxes meet without a seam.
             # Only widen at the edges of a word, or the box would cover letters.
             origin = math.floor(piece.x)
-            left = PAD + round(piece.x) - origin - (4 if piece.word_start else 0)
+            left = PAD + round(piece.x - piece.lead) - origin - (4 if piece.word_start else 0)
             right = PAD + round(piece.x + piece.width) - origin + (4 if piece.word_end else 0)
             radius = min(10, (right - left - 1) // 2)  # Pillow rejects wider corners
             ImageDraw.Draw(mask).rounded_rectangle(
@@ -367,7 +383,7 @@ class Renderer:
             img.paste(
                 (*_hex_to_rgb(piece.color), 255),
                 (0, 0),
-                mask.resize(size, Image.Resampling.LANCZOS),
+                mask.resize(size, Image.Resampling.BOX),  # keeps joined edges seamless
             )
         fill = (14, 14, 16, 255) if boxed else (*self.text_rgb, 255)
         ImageDraw.Draw(img).text((PAD + frac, PAD + 8), piece.text, font=self.font, fill=fill)
@@ -514,10 +530,33 @@ class Renderer:
                 size = 0.8 + 0.2 * _ease_out_back(u, 1.0)
             self._paste_scaled(frame, piece, left, y, scale, size, min(1.0, u / 0.3))
 
+        phrases: dict[int, list[Piece]] = {}
         for piece in row.pieces[: row.settled_count]:
-            echo = self._echo(piece, t)
+            if piece.span is not None:
+                phrases.setdefault(piece.span, []).append(piece)
+        for span, pieces in phrases.items():
+            echo = self._echo(pieces[-1], t)
             if echo > 0.02:
-                self._paste_scaled(frame, piece, left, y, scale, 1 + 0.16 * echo, min(1.0, echo * 1.6))
+                phrase = self._phrase(span, pieces)
+                # Long phrases grow by the same few pixels as short ones
+                growth = min(0.16, 22 / phrase.width)
+                self._paste_scaled(
+                    frame, phrase, left, y, scale, 1 + growth * echo, min(1.0, echo * 1.6)
+                )
+
+    def _phrase(self, span: int, pieces: list[Piece]) -> Piece:
+        """All syllables of a phrase as one piece, so they move together."""
+        cached = self.phrases.get(span)
+        if cached is None or cached[0] != len(pieces):
+            first, last = pieces[0], pieces[-1]
+            x = float(math.floor(first.x))
+            whole = Piece(text="", x=x, width=last.x + last.width - x, start=first.start)
+            size = (math.ceil(whole.width) + 2 * PAD + 1, self.row_h + 2 * PAD)
+            whole.sprite = Image.new("RGBA", size, (*self.text_rgb, 0))
+            for piece in pieces:
+                whole.sprite.alpha_composite(self._sprite(piece), (math.floor(piece.x - x), 0))
+            cached = self.phrases[span] = (len(pieces), whole)
+        return cached[1]
 
     def _paste_scaled(
         self,

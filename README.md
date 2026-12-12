@@ -62,9 +62,11 @@ cuts by time in place of `--lines`.
 
 ## How it works
 
-- **Rhymes**: words are split into syllables using Tagalog and Taglish spelling rules. The
-  detector matches 3-syllable endings, then 2-syllable endings, then single syllables, and
-  finally makes sure the line endings of a couplet share a color.
+- **Rhymes**: phrases are compared, not just words, so "huwag kang" rhymes with "humakbang" and
+  "hanggang". Sounds follow Tagalog *tugma*: e/i and o/u count as the same vowel, and final
+  consonants rhyme within their family (b, d, g, k, p, t or m, n, ng). Everything that rhymes
+  gets one color, and `analyze_rhymes.py` prints the scheme (A, B, C...) with the phrases in
+  each. English is matched by spelling, so English-heavy verses are less accurate.
 - **Timing**: online lyrics only say when each line starts, and often belong to a release that
   starts seconds earlier or later than your audio. `align_lyrics.py` isolates the vocals with
   Demucs, then matches the text to them letter by letter. It lists any lines it is unsure
