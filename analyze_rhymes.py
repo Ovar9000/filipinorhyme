@@ -1,4 +1,4 @@
-"""Step 2: Syllable-level Filipino/Tagalog & Taglish rhyme-scheme detector.
+"""Step 3: Syllable-level Filipino/Tagalog & Taglish rhyme-scheme detector.
 
 Splits words into syllables, detects multi-syllable chains (2-3 syllable multis)
 and strong single-syllable rhymes within a sliding bar window, and assigns
@@ -364,7 +364,7 @@ def print_preview(rhymes_payload: dict[str, Any], limit: int = 24) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Step 2: Syllable-level Filipino rap rhyme detector."
+        description="Step 3: Syllable-level Filipino rap rhyme detector."
     )
     parser.add_argument("lyrics_json", type=Path, help="Path to Step 1 lyrics JSON")
     parser.add_argument("--window", type=int, default=6, help="Line window for rhyme grouping")

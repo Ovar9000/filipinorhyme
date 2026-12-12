@@ -5,7 +5,8 @@ Works with either:
   - A YouTube URL or search query via yt-dlp (if installed)
 
 Optionally slices a Step 1 lyrics JSON (--lyrics) to the same time window
-and re-zeros timestamps to start at 0.0s for the clip.
+and re-zeros timestamps to start at 0.0s for the clip. With aligned lyrics,
+--lines picks the clip by line number, so it never cuts into a word.
 """
 
 from __future__ import annotations
@@ -19,6 +20,10 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+
+CLIP_LEAD_SEC = 0.6
+CLIP_TAIL_SEC = 0.8
 
 
 def parse_timestamp(value: str) -> float:
@@ -103,6 +108,27 @@ def trim_audio(
     return dst
 
 
+def line_range_times(lyrics_path: Path, value: str) -> tuple[float, float]:
+    """Turn a 1-based line range such as '27-42' into clip start and end seconds."""
+    data = json.loads(lyrics_path.read_text(encoding="utf-8"))
+    lines = data["lines"]
+    if not data.get("aligned"):
+        raise ValueError("--lines needs lyrics from align_lyrics.py, whose times match the audio.")
+    match = re.fullmatch(r"(\d+)-(\d+)", value.strip())
+    first, last = (int(n) for n in match.groups()) if match else (0, 0)
+    if not 1 <= first <= last <= len(lines):
+        raise ValueError(f"--lines must look like 1-{len(lines)}, got {value!r}.")
+
+    # Leave some air on both sides without catching the neighbouring lines
+    start, end = lines[first - 1]["start_sec"], lines[last - 1]["end_sec"]
+    before = lines[first - 2]["end_sec"] if first > 1 else 0.0
+    after = lines[last]["start_sec"] if last < len(lines) else data["duration_sec"]
+    return (
+        round(max(start - CLIP_LEAD_SEC, min(before, start)), 3),
+        round(min(end + CLIP_TAIL_SEC, max(after, end)), 3),
+    )
+
+
 def slice_lyrics_json(
     lyrics_path: Path,
     out_path: Path,
@@ -131,14 +157,22 @@ def slice_lyrics_json(
         else:
             adj_end = None
 
-        new_lines.append(
-            {
-                "index": len(new_lines),
-                "start_sec": adj_start,
-                "end_sec": adj_end,
-                "text": line["text"],
-            }
-        )
+        new_line = {
+            "index": len(new_lines),
+            "start_sec": adj_start,
+            "end_sec": adj_end,
+            "text": line["text"],
+        }
+        if line.get("words"):
+            new_line["words"] = [
+                {
+                    "text": word["text"],
+                    "letters": [None if t is None else round(t - offset, 3) for t in word["letters"]],
+                    "end_sec": round(word["end_sec"] - offset, 3),
+                }
+                for word in line["words"]
+            ]
+        new_lines.append(new_line)
 
     clip_end = end if end is not None else data.get("duration_sec")
     clipped = {
@@ -163,19 +197,24 @@ def main() -> int:
 
     parser.add_argument("--start", help="Clip start time (e.g. 1:15 or 75.5)")
     parser.add_argument("--end", help="Clip end time (e.g. 2:05 or 125)")
+    parser.add_argument("--lines", help="Clip by lyric line numbers, e.g. 27-42 (aligned lyrics)")
     parser.add_argument("--lyrics", type=Path, help="Step 1 lyrics JSON to slice to the same clip")
     parser.add_argument("--out", type=Path, help="Output audio path (default: audio/<name>.mp3)")
     args = parser.parse_args()
 
+    if args.lines and (args.start or args.end or not args.lyrics):
+        parser.error("--lines needs --lyrics and replaces --start/--end.")
     start_sec = parse_timestamp(args.start) if args.start else None
     end_sec = parse_timestamp(args.end) if args.end else None
     if start_sec is not None and end_sec is not None and end_sec <= start_sec:
         parser.error("--end must be greater than --start.")
 
     try:
+        if args.lines:
+            start_sec, end_sec = line_range_times(args.lyrics, args.lines)
         if args.file:
             src_audio = args.file
-            default_stem = slugify(src_audio.stem)
+            default_stem = slugify(src_audio.stem.removesuffix("_full"))
         else:
             default_stem = slugify(args.query)
             full_path = Path("audio") / f"{default_stem}_full.mp3"
@@ -195,7 +234,7 @@ def main() -> int:
             lyrics_out = args.lyrics.with_name(f"{args.lyrics.stem}_clip.json")
             clipped = slice_lyrics_json(args.lyrics, lyrics_out, start=start_sec, end=end_sec)
             print(f"Saved {len(clipped['lines'])} clipped lines -> {lyrics_out}")
-    except (RuntimeError, FileNotFoundError, subprocess.CalledProcessError) as exc:
+    except (RuntimeError, ValueError, FileNotFoundError, subprocess.CalledProcessError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
