@@ -18,7 +18,6 @@ from dataclasses import dataclass
 from rhyme_chains import Sound, sound_of
 from rhyme_families import (
     FUNCTION_WORDS,
-    MIN_RHYME,
     Syllable,
     Tail,
     Word,
@@ -31,7 +30,10 @@ MEANING_LINES = 8  # punchlines may take a while to come back
 HOMOPHONE_LINES = 3
 MOSAIC_LINES = 3
 TENSE_LINES = 2
-MIN_MOSAIC = 7.5  # bits
+MIN_MOSAIC = 9.0  # bits
+MIN_WHOLE_MOSAIC = 7.0
+MIN_MELODY = 4  # syllables
+VOICELESS = str.maketrans("dgbz", "tkps")
 MAX_MOSAIC = 6  # syllables
 
 # Roots whose spelling hides two unrelated meanings
@@ -287,6 +289,10 @@ def _mosaics(verse: _Verse) -> list[Device]:
                     limit = min(i + 1, j + 1, MAX_MOSAIC, j - i if earlier == later else MAX_MOSAIC)
                     if best := _best_mosaic(verse, units_a[: i + 1], units_b[: j + 1], limit):
                         found.append(best)
+                    elif later - earlier == 1:
+                        melody = _vowel_mosaic(units_a[: i + 1], units_b[: j + 1], verse)
+                        if melody:
+                            found.append((0.0, melody))  # only where nothing firmer fits
     found.sort(key=lambda f: -f[0])
     taken: set[Syllable] = set()
     kept = []
@@ -299,16 +305,50 @@ def _mosaics(verse: _Verse) -> list[Device]:
     return kept
 
 
-def _best_mosaic(
-    verse: _Verse, a: list[_Unit], b: list[_Unit], limit: int
-) -> tuple[float, Device] | None:
-    if a[-1].sound != b[-1].sound:
-        return None  # the last syllable has to rhyme fully
-    score, best = 0.0, None
-    for length in range(1, limit + 1):
+def _vowel_mosaic(a: list[_Unit], b: list[_Unit], verse: _Verse) -> Device | None:
+    """'nga-nga-mus-ta' / 'nang na-roon sa': neighbouring lines that share a vowel melody.
+
+    The endings inside may differ, so it takes four syllables, a tune that changes (a-a-u-a, not
+    a-a-a-a), one word on one side and whole words on the other to carry the rhyme.
+    """
+    if coda_match(a[-1].syllable.coda, b[-1].syllable.coda) < 0.8:
+        return None
+    best = None
+    for length in range(1, min(len(a), len(b), MAX_MOSAIC) + 1):
         x, y = a[-length], b[-length]
         if x.sound.vowel != y.sound.vowel:
             break
+        run_a, run_b = a[-length:], b[-length:]
+        words_a, words_b = verse.words_of(run_a), verse.words_of(run_b)
+        if min(len(words_a), len(words_b)) > 1:
+            break
+        if length < MIN_MELODY or len(words_a) == len(words_b):
+            continue
+        many, many_start = (words_b, y) if len(words_a) == 1 else (words_a, x)
+        changes = len({u.sound.vowel for u in run_a}) > 1
+        if changes and many_start.starts_word and not all(_is_filler(w) for w in many):
+            pair = [u.syllable for u in run_a], [u.syllable for u in run_b]
+            best = Device("mosaic", *pair, f"{length} syllables, same vowels")
+    return best
+
+
+def _best_mosaic(
+    verse: _Verse, a: list[_Unit], b: list[_Unit], limit: int
+) -> tuple[float, Device] | None:
+    if not _same_ending(a[-1].syllable.coda, b[-1].syllable.coda):
+        return None
+    score, best = 0.0, None
+    opened = False  # reached a looser first syllable
+    for length in range(1, limit + 1):
+        x, y = a[-length], b[-length]
+        if opened:
+            break
+        if x.sound != y.sound:
+            # Every syllable has to line up. Only the first may be looser, when both
+            # phrases start there: 'ang gilid' / 'makitid'
+            opened = x.sound.vowel == y.sound.vowel and x.starts_word and y.starts_word
+            if length < 3 or not opened:
+                break
         score += verse.bits(x, y)
         run_a, run_b = a[-length:], b[-length:]
         words_a, words_b = verse.words_of(run_a), verse.words_of(run_b)
@@ -317,24 +357,30 @@ def _best_mosaic(
         if length < 2 or len(words_a) == len(words_b):
             continue
         one, many = (words_a, words_b) if len(words_a) == 1 else (words_b, words_a)
-        one_start = x if one is words_a else y
-        if not (one_start.starts_word or length >= 3):
-            continue  # 'ka-[ilangan]': only part of the word is heard
+        one_start, many_start = (x, y) if one is words_a else (y, x)
+        if not (one_start.starts_word or many_start.starts_word or length >= 4):
+            continue  # cut out of the middle on both sides: nobody hears it as a unit
         if all(_is_filler(w) for w in many) or _is_filler(one[0]):
             continue
         if bare_root(one[0].text) in {bare_root(w.text) for w in many}:
             continue  # 'sa akin' / 'akin'
         if one[0].text.endswith(many[-1].text.strip("'")) and not _is_filler(many[-1]):
             continue
-        alike = sum(p.sound == q.sound for p, q in zip(run_a, run_b))
         closed = sum(p.sound.ending != "open" for p in run_a)
-        many_start = y if one is words_a else x
-        if length == 2 and not (many_start.starts_word and (alike == 2 or one_start.starts_word)):
-            continue  # two syllables are only heard when they are whole words
-        if alike >= length - 1 and closed and score >= MIN_MOSAIC:
+        if length == 2 and not (many_start.starts_word and one_start.starts_word and closed == 2):
+            continue  # two syllables are only heard when they are whole, closed words
+        # Whole words on both sides are easier to hear: 'abalahin' / 'ama namin'
+        whole = one_start.starts_word and many_start.starts_word
+        if closed and score >= (MIN_WHOLE_MOSAIC if whole else MIN_MOSAIC):
             pair = [u.syllable for u in run_a], [u.syllable for u in run_b]
             best = score, Device("mosaic", *pair, f"{length} syllables")
     return best
+
+
+def _same_ending(a: str, b: str) -> bool:
+    """Same final consonant, or a pair the ear confuses: n/ng, t/d, k/g, p/b."""
+    a, b = (re.sub(r"ng$", "n", c.rstrip("h")).translate(VOICELESS) for c in (a, b))
+    return a[-1:] == b[-1:]
 
 
 def _family_mosaics(families: list[list[Tail]]) -> list[Device]:
@@ -344,12 +390,12 @@ def _family_mosaics(families: list[list[Tail]]) -> list[Device]:
         for a, b in zip(family, family[1:]):
             if a.crosses_words == b.crosses_words or b.line - a.line > MOSAIC_LINES:
                 continue
-            score, length = similarity(a, b)
+            _, length = similarity(a, b)
             single = b if a.crosses_words else a
             closed = all(s.coda.rstrip("h") for t in (a, b) for s in t.syllables[:length])
             # 'hanggang' / 'wag kang': two syllables need full, closed sounds to be heard
             whole = length >= 3 or (length == len(single.syllables) and closed)
-            if score >= MIN_RHYME and length >= 2 and whole:
+            if length >= 2 and whole and _same_ending(a.syllables[0].coda, b.syllables[0].coda):
                 first, second = (t.syllables[:length][::-1] for t in (a, b))
                 found.append(Device("mosaic", first, second, f"{length} syllables"))
     return found

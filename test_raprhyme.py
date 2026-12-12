@@ -113,13 +113,60 @@ def test_phrase_is_drawn_as_one_box():
     assert not (hu.round_right or wag.round_left or wag.round_right or kang.round_left)
 
 
-def test_earlier_rhyme_lights_up_when_answered():
-    renderer = Renderer(analyze_rhymes(make_lyrics("humakbang dito", "huwag kang dito")))
-    bang = renderer.rows[0].pieces[2]
-    kang = renderer.rows[1].pieces[2]
-    assert kang.start in bang.answered
-    assert renderer._echo(bang, kang.start + 0.1) > 0.5
-    assert renderer._echo(bang, kang.start - 0.1) == 0
+def highlighted(*texts):
+    """The colored text of each line, with a space between separate pieces."""
+    lines = analyze_rhymes(make_lyrics(*texts))["lines"]
+    return [
+        " ".join(
+            "".join(s["text"] for s in tok["syllables"] if s["color"])
+            for tok in line["tokens"]
+            if any(s["color"] for s in tok["syllables"])
+        )
+        for line in lines
+    ]
+
+
+def test_vowel_melody_between_neighbouring_lines_is_a_mosaic():
+    lines = "Ba't ako nangangamusta?", "Ilang araw ka nang naroon sa panaginip ko"
+    assert ("na-nga-nga-mus-ta", "ka nang na-roon sa") in wordplay("mosaic", *lines)
+    first, second = highlighted(*lines)
+    assert "nangangamusta" in first and "ka nang naroon sa" in second
+
+
+def test_loose_mosaics_are_left_out():
+    # Other endings, cut out of the middle of a word, or not next to each other
+    far = "Ba't ako nangangamusta?", "oo", "oo", "Pero mukhang ayos ka naman"
+    assert not wordplay("mosaic", *far)
+    assert not wordplay("mosaic", "hindi maniwala", "na ikaw ang")
+
+
+def test_finished_words_do_not_change_when_a_later_word_rhymes():
+    renderer = Renderer(
+        analyze_rhymes(make_lyrics("humakbang, ang iba, huwag kang")), unit=1
+    )
+    first = renderer.rows[0].pieces[:3]
+    last = renderer.rows[0].pieces[-1]
+    assert first[-1].color and last.color == first[-1].color
+    edge = renderer.left + int(first[-1].x + first[-1].width)
+    box = (0, renderer.focus_y, edge, renderer.focus_y + renderer.row_h)
+    before = renderer.frame(last.start - 0.1).crop(box)
+    for t in (last.start, last.start + 0.05, last.start + 0.2):
+        assert ImageChops.difference(before, renderer.frame(t).crop(box)).getbbox() is None
+
+
+def test_raw_frames_match_the_drawn_ones():
+    data = analyze_rhymes(make_lyrics("humakbang dito", "huwag kang dito"))
+    drawn, raw = Renderer(data, unit=1), Renderer(data, unit=1)
+    for i in range(45):
+        assert b"".join(raw.frame_chunks(i / 10)) == drawn.frame(i / 10).tobytes()
+
+
+def test_4k_is_the_default_and_twice_the_1080p_layout():
+    data = analyze_rhymes(make_lyrics("humakbang", "huwag kang"))
+    large, small = Renderer(data), Renderer(data, unit=1)
+    assert large.frame(0.5).size == (3840, 2160) and small.frame(0.5).size == (1920, 1080)
+    assert Renderer(data, vertical=True).frame(0.5).size == (2160, 3840)
+    assert large.rows[0].width == pytest.approx(2 * small.rows[0].width, rel=0.02)
 
 
 def test_syllable_times_are_ordered_and_inside_the_line():
@@ -153,7 +200,7 @@ def test_slicing_without_end_shortens_the_duration(tmp_path):
 
 def test_lyrics_are_prewritten_and_current_row_is_centered():
     renderer = Renderer(analyze_rhymes(make_lyrics("isa dalawa", "tatlo apat", "lima anim")))
-    box = ImageChops.difference(renderer.frame(-0.5), renderer._background(-1.0)).getbbox()
+    box = ImageChops.difference(renderer.frame(-0.5), renderer.bg).getbbox()
     assert box is not None  # visible before anything is rapped
     for t, row in [(1.5, 0), (3.5, 1), (5.9, 2)]:
         top, scale = next((y, s) for r, y, s, _ in renderer._layout(t) if r is renderer.rows[row])
@@ -176,12 +223,12 @@ def test_light_theme_is_white_and_rows_share_a_left_edge(vertical):
         white = Image.new("RGB", band.size, (255, 255, 255))
         edges.append(ImageChops.difference(band, white).getbbox()[0])
     assert len(edges) == 3
-    assert all(abs(edge - renderer.left) <= 8 for edge in edges)
+    assert all(abs(edge - renderer.left) <= 8 * renderer.unit for edge in edges)
 
 
 def test_appear_mode_hides_words_until_rapped():
     renderer = Renderer(analyze_rhymes(make_lyrics("isa dalawa tatlo")), reveal="appear")
-    empty = renderer._background(-1.0)
+    empty = renderer.bg
 
     def inked_width(t):
         box = ImageChops.difference(renderer.frame(t), empty).getbbox()
@@ -316,8 +363,3 @@ def test_tense_rhymes():
     same_tense = wordplay("tense", "tutulungan, tutulugan, tututukan")
     assert same_tense == [("tu-tu-lu-ngan", "tu-tu-lu-gan"), ("tu-tu-lu-gan", "tu-tu-tu-kan")]
     assert wordplay("tense", "hanggang madapa", "madadapa ka") == [("ma-da-pa", "ma-da-da-pa")]
-
-
-def test_legend_lists_only_the_wordplay_in_the_song():
-    assert len(Renderer(analyze_rhymes(make_lyrics("humakbang", "huwag kang"))).legend) == 1
-    assert Renderer(analyze_rhymes(make_lyrics("isa", "dalawa"))).legend == []

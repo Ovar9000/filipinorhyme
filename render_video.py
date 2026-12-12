@@ -2,13 +2,13 @@
 
 The lyrics are already written on the page. As each syllable is rapped, its rhyme
 color sweeps over it, always in the middle of the screen, while finished lines roll
-up and the next ones roll in. When a syllable answers an earlier rhyme, the earlier
-one lights up at the same moment, and each finished line gets its end-rhyme letter.
-Wordplay is underlined, and the legend at the top lights up when it lands.
+up and the next ones roll in. Once colored, a word stays as it is. Each finished line
+gets its end-rhyme letter in the margin.
 
 `--reveal appear` hides the lyrics until they are rapped instead.
 
 Every position is computed from the time alone, so motion is the same at any fps.
+Sizes are written for 1080p and multiplied by `Renderer.unit`, so 4K is drawn natively.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from timing import add_syllable_times
 
@@ -35,8 +35,7 @@ SYNC_LEAD_SEC = 0.04  # show a syllable just before it is heard, so it never fee
 
 POP_SEC = 0.24  # how long a syllable takes to land when words appear
 MIN_SWEEP_SEC, MAX_SWEEP_SEC = 0.08, 0.3  # how long the color takes to cross a syllable
-GLOW_SEC = 0.6  # afterglow of a highlighted syllable
-ECHO_SEC = 0.8  # how long an earlier rhyme stays lit when it is answered
+LETTER_SEC = 0.25  # fade-in of the end-rhyme letter
 
 ROLL_LEAD_SEC = 0.2  # start rolling before the next row's first syllable
 ROLL_SPEED = 15.0  # spring stiffness: higher is snappier
@@ -45,10 +44,8 @@ SIDE_SCALE = 0.76  # size of the other rows next to the current one
 PAST_ALPHA = 0.62
 UNSUNG_ALPHA = 0.5
 
-TINT_SEC = 0.8  # time for the background to take on a new rhyme color
 TAIL_SEC = 1.5  # hold after the last line when no duration is known
 PAD = 28  # room around a syllable for its overshoot and glyph overhang
-GLOW_PAD = 56
 
 FONT_CANDIDATES = {
     "regular": [
@@ -69,16 +66,6 @@ FONT_CANDIDATES = {
 }
 
 
-# Underline pattern and legend label of each kind of wordplay: (drawn px, gap px)
-WORDPLAY = {
-    "homophone": ((1, 0), "homophone"),
-    "mosaic": ((16, 8), "mosaic rhyme"),
-    "tense": ((5, 6), "tense rhyme"),
-}
-UNDERLINE = 5  # px thick
-LEGEND_SEC = 1.6  # how long a legend entry stays lit
-
-
 @dataclass
 class Piece:
     """A syllable (or punctuation mark) placed on a row."""
@@ -94,12 +81,9 @@ class Piece:
     word_start: bool = True
     word_end: bool = True
     span: int | None = None  # pieces with the same span form one rhyming phrase
-    device: str | None = None  # kind of wordplay it belongs to
     lead: float = 0.0  # gap to the left that the box covers, to join two words
     sweep: float = 0.2  # seconds the color takes to cross it
-    answered: list[float] = field(default_factory=list)  # when later rhymes answer it
     sprite: Image.Image | None = None
-    glow: Image.Image | None = None
 
 
 @dataclass
@@ -114,7 +98,6 @@ class Row:
     settled: Image.Image | None = None  # the row with everything rapped so far
     settled_count: int = 0
     resting: dict[str, Image.Image] = field(default_factory=dict)  # shrunk copies
-    badge: Image.Image | None = None
 
 
 def _spring(elapsed: float) -> float:
@@ -123,6 +106,8 @@ def _spring(elapsed: float) -> float:
         return 0.0
     wd = ROLL_SPEED * math.sqrt(1 - ROLL_DAMPING**2)
     decay = math.exp(-ROLL_DAMPING * ROLL_SPEED * elapsed)
+    if decay < 0.0005:
+        return 1.0  # at rest: what is left is far less than a pixel
     return 1 - decay * (
         math.cos(wd * elapsed) + ROLL_DAMPING * ROLL_SPEED / wd * math.sin(wd * elapsed)
     )
@@ -192,13 +177,9 @@ def _layout_line(
     line: dict[str, Any],
     font: ImageFont.FreeTypeFont,
     max_width: int,
-    index: dict[tuple[int, int], Piece],
 ) -> list[list[Piece]]:
-    """Place a line's syllables, wrapping between words. Returns rows of pieces.
-
-    Fills `index` with the piece of each (token, syllable).
-    """
-    token_of = {id(tok): i for i, tok in enumerate(line["tokens"])}
+    """Place a line's syllables, wrapping between words. Returns rows of pieces."""
+    final: Piece | None = None
     rows: list[list[Piece]] = [[]]
     x = 0.0
     last_start = line["start_sec"]
@@ -230,16 +211,15 @@ def _layout_line(
                     start=last_start,
                     color=syl.get("color"),
                     span=syl.get("rhyme_span"),
-                    device=syl.get("device"),
                     word_start=i == 0,
                     word_end=i == last,
                 )
                 rows[-1].append(piece)
                 if part.get("is_word"):
-                    index[token_of[id(part)], i] = piece
+                    final = piece
                 x += width
-    if index:
-        index[max(index)].ends_line = True
+    if final:
+        final.ends_line = True
     for row in rows:
         _join_phrases(row)
     return rows
@@ -251,28 +231,11 @@ def _join_phrases(row: list[Piece]) -> None:
         if mark.span is None and before.span is not None and before.span == after.span:
             # The hyphen inside 'pag-asa'
             mark.color, mark.span = before.color, before.span
-            mark.device = before.device if before.device == after.device else None
     for left, right in zip(row, row[1:]):
         if left.span is not None and left.span == right.span:
             left.round_right = right.round_left = False
             left.word_end = right.word_start = False
-            right.lead = min(float(PAD), right.x - left.x - left.width)
-
-
-def _draw_pattern(
-    draw: ImageDraw.ImageDraw,
-    left: int,
-    right: int,
-    top: int,
-    pattern: tuple[int, int],
-    ink: tuple[int, int, int, int],
-    phase: int = 0,
-) -> None:
-    """A solid, dashed or dotted line. `phase` keeps it even across neighbouring syllables."""
-    on, off = pattern
-    for x in range(left, right):
-        if (x + phase) % (on + off) < on:
-            draw.line([x, top, x, top + UNDERLINE - 1], fill=ink)
+            right.lead = right.x - left.x - left.width
 
 
 class Renderer:
@@ -286,6 +249,7 @@ class Renderer:
         font_path: Path | None = None,
         image_path: Path | None = None,
         offset: float = 0.0,
+        unit: int = 2,
     ) -> None:
         raw_lines = data.get("lines", [])
         if not raw_lines:
@@ -299,20 +263,22 @@ class Renderer:
             raise ValueError("Rhyme data missing or outdated. Run analyze_rhymes.py on the lyrics.")
         add_syllable_times(raw_lines)
 
-        self.width, self.height = (1080, 1920) if vertical else (1920, 1080)
-        self.vertical = vertical
-        self.header_h = 124 if vertical else 68
+        self.unit = unit  # 1 = 1080p, 2 = 4K
+        self.width, self.height = (1080 * unit, 1920 * unit) if vertical else (1920 * unit, 1080 * unit)
+        self.header_h = (96 if vertical else 72) * unit
+        self.pad = PAD * unit
         self.prewritten = reveal == "sweep"
         self.offset = offset
         self.dark = dark
         self.text_rgb: RGB = (242, 242, 245) if dark else (16, 16, 18)
-        self.font = _load_font(font_size or 60, "regular", font_path)
-        self.badge_font = _load_font(30, "bold")
+        self.font = _load_font((font_size or 60) * unit, "regular", font_path)
+        self.letter_font = _load_font(34 * unit, "bold")
         self.ascent, self.descent = self.font.getmetrics()
-        self.row_h = self.ascent + self.descent + 18
+        self.row_h = self.ascent + self.descent + 18 * unit
         # The area lyrics may use, with the end-rhyme letters in the left margin.
         # A portrait takes its share of it.
-        self.left, self.right = (104, self.width - 56) if vertical else (150, self.width - 110)
+        left, right = (104, 56) if vertical else (150, 110)
+        self.left, self.right = left * unit, self.width - right * unit
         self.bg = self._draw_background(data, dark)
         self.bottom = self.height
         self.portrait: Image.Image | None = None
@@ -320,8 +286,6 @@ class Renderer:
             self._place_portrait(image_path, vertical)
         self.rows: list[Row] = []
         self._build_rows(raw_lines)
-        self._build_legend(data)
-        self.endings = [p for row in self.rows for p in row.pieces if p.ends_line and p.color]
 
         last_end = max(line.get("end_sec") or line["start_sec"] + TAIL_SEC for line in raw_lines)
         self.duration = max(float(data.get("duration_sec") or 0.0), last_end)
@@ -332,20 +296,19 @@ class Renderer:
         self.fade_out = Image.linear_gradient("L").resize((self.width, fade_h))
         self.fade_in = self.fade_out.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
         self.header = self.bg.crop((0, 0, self.width, self.header_h))
-        self.tint_mask = self._draw_tint_mask(0.34 if dark else 0.26)
+        self._page: Image.Image | None = None
+        self._page_state: list[tuple] | None = None
+        self._page_bytes = memoryview(b"")
 
     def _build_rows(self, raw_lines: list[dict[str, Any]]) -> None:
-        placed: dict[tuple[int, int, int], Piece] = {}
-        for line_idx, raw in enumerate(raw_lines):
-            index: dict[tuple[int, int], Piece] = {}
-            wrapped = [r for r in _layout_line(raw, self.font, self.right - self.left, index) if r]
-            placed.update({(line_idx, *key): piece for key, piece in index.items()})
+        for raw in raw_lines:
+            wrapped = [r for r in _layout_line(raw, self.font, self.right - self.left) if r]
             for i, pieces in enumerate(wrapped):
                 last = i + 1 == len(wrapped)
                 self.rows.append(
                     Row(
                         pieces=pieces,
-                        gap=18 if last else 2,
+                        gap=16 * self.unit if last else 0,
                         start=pieces[0].start,
                         width=pieces[-1].x + pieces[-1].width,
                         scheme=raw["end_rhyme"] if last else None,
@@ -357,52 +320,6 @@ class Renderer:
             gap = following.start - piece.start
             piece.sweep = min(MAX_SWEEP_SEC, max(MIN_SWEEP_SEC, gap))
 
-        for line_idx, raw in enumerate(raw_lines):
-            for tok_idx, tok in enumerate(raw["tokens"]):
-                for syl_idx, syl in enumerate(tok["syllables"]):
-                    answer = placed[line_idx, tok_idx, syl_idx]
-                    for earlier in syl.get("answers", []):
-                        placed[tuple(earlier)].answered.append(answer.start)
-        self.placed = placed
-
-    def _build_legend(self, data: dict[str, Any]) -> None:
-        """Legend entries for the wordplay in this song: (position, idle, lit, landing times)."""
-        self.legend: list[tuple[tuple[int, int], Image.Image, Image.Image, list[float]]] = []
-        times: dict[str, list[float]] = {}
-        for play in data.get("rhymes", {}).get("wordplay", []):
-            piece = self.placed[tuple(play["lands_on"])]
-            times.setdefault(play["kind"], []).append(piece.start)
-        font = _load_font(24, "bold")
-        entries = []
-        for kind, (pattern, label) in WORDPLAY.items():
-            if kind not in times:
-                continue
-            width = round(font.getlength(label)) + 78
-            idle, lit = (Image.new("RGBA", (width, 38), (*self.text_rgb, 0)) for _ in range(2))
-            ImageDraw.Draw(lit).rounded_rectangle([0, 0, width - 1, 37], 19, fill=self.text_rgb)
-            paper = (14, 15, 18) if self.dark else (255, 255, 255)
-            for img, ink in ((idle, self.text_rgb), (lit, paper)):
-                draw = ImageDraw.Draw(img)
-                _draw_pattern(draw, 14, 54, 17, pattern, (*ink, 255), phase=-14)
-                draw.text((64, 18), label, font=font, fill=(*ink, 255), anchor="lm")
-            entries.append((_with_alpha(idle, 0.5), lit, times[kind]))
-        if self.vertical:
-            x, y = self.left - 14, 74  # its own line, below the title
-        else:
-            x, y = self.width - 44 - sum(e[0].width + 8 for e in entries), 14
-        for idle, lit, landed in entries:
-            self.legend.append(((x, y), idle, lit, landed))
-            x += idle.width + 8
-
-    def _draw_legend(self, frame: Image.Image, t: float) -> None:
-        for pos, idle, lit, times in self.legend:
-            frame.paste(idle, pos, idle)
-            age = min((t - time for time in times if time <= t), default=LEGEND_SEC)
-            if age < LEGEND_SEC:
-                strength = min(1.0, age / 0.08, (LEGEND_SEC - age) / 0.5)
-                glow = _with_alpha(lit, strength)
-                frame.paste(glow, pos, glow)
-
     def _draw_background(self, data: dict[str, Any], dark: bool) -> Image.Image:
         bg = _make_radial_bg(
             self.width,
@@ -410,38 +327,19 @@ class Renderer:
             center=(38, 40, 47) if dark else (255, 255, 255),
             edge=(14, 15, 18) if dark else (255, 255, 255),
         )
-        draw = ImageDraw.Draw(bg)
-        bar, ink, rule = (
-            ((0, 0, 0), (245, 245, 245), (0, 0, 0))
-            if dark
-            else ((255, 255, 255), (16, 16, 18), (222, 223, 226))
-        )
-        draw.rectangle([0, 0, self.width, self.header_h - 1], fill=bar)
-        draw.line([0, self.header_h - 2, self.width, self.header_h - 2], fill=rule, width=2)
-        draw.text(
-            (self.left, 42 if self.vertical else self.header_h // 2),
+        ImageDraw.Draw(bg).text(
+            (self.left, self.header_h // 2),
             " - ".join(t for t in (data.get("artist"), data.get("track")) if t),
-            font=_load_font(28, "bold"),
-            fill=ink,
+            font=_load_font(24 * self.unit, "bold"),
+            fill=self._mix(0.55),
             anchor="lm",
         )
         return bg
 
-    def _draw_tint_mask(self, strength: float) -> Image.Image:
-        """Soft light around the current row that takes on the rhyme color."""
-        size = (int(self.width * 1.3), int(self.height * 0.95))
-        blob = ImageChops.invert(Image.radial_gradient("L")).resize(size, Image.Resampling.BICUBIC)
-        # The gradient is 181 at the middle of each edge: be fully dark by then
-        blob = blob.point(
-            [int(255 * strength * max(0.0, 1 - (255 - v) / 178) ** 1.5) for v in range(256)]
-        )
-        # Grain inside the light only, so it has no bands and the page stays clean
-        grainy = ImageChops.add(blob, Image.effect_noise(size, 4), scale=1, offset=-128)
-        blob = Image.composite(grainy, blob, blob.point([255 * (v > 3) for v in range(256)]))
-        mask = Image.new("L", (self.width, self.height), 0)
-        center_y = self.focus_y + self.row_h // 2
-        mask.paste(blob, (int(self.width * 0.35) - size[0] // 2, center_y - size[1] // 2))
-        return mask
+    def _mix(self, strength: float) -> RGB:
+        """The text color faded towards the page."""
+        page = (14, 15, 18) if self.dark else (255, 255, 255)
+        return tuple(round(p + (c - p) * strength) for c, p in zip(self.text_rgb, page))
 
     def _place_portrait(self, path: Path, vertical: bool) -> None:
         """Fit the portrait where it cannot cover the lyrics."""
@@ -459,17 +357,17 @@ class Renderer:
         if vertical:
             self.bottom = self.portrait_pos[1]
         else:
-            self.right = x - 60
+            self.right = x - 60 * self.unit
 
     def _blank(self, row: Row) -> Image.Image:
-        size = (math.ceil(row.width) + 2 * PAD + 2, self.row_h + 2 * PAD)
+        size = (math.ceil(row.width) + 2 * self.pad + 2, self.row_h + 2 * self.pad)
         return Image.new("RGBA", size, (*self.text_rgb, 0))
 
     def _draw_piece(self, piece: Piece, highlight: bool = True) -> Image.Image:
         """Draw one syllable, on its rhyme color when it has one."""
         # Keep the sub-pixel part of x so letters stay evenly spaced
         frac = piece.x - math.floor(piece.x)
-        size = (math.ceil(piece.width + frac) + 2 * PAD, self.row_h + 2 * PAD)
+        size = (math.ceil(piece.width + frac) + 2 * self.pad, self.row_h + 2 * self.pad)
         boxed = highlight and piece.color is not None
         img = Image.new("RGBA", size, (*self.text_rgb, 0))
         if boxed:
@@ -479,11 +377,13 @@ class Renderer:
             # Snap edges to whole pixels so neighbouring boxes meet without a seam.
             # Only widen at the edges of a word, or the box would cover letters.
             origin = math.floor(piece.x)
-            left = PAD + round(piece.x - piece.lead) - origin - (4 if piece.word_start else 0)
-            right = PAD + round(piece.x + piece.width) - origin + (4 if piece.word_end else 0)
-            radius = min(10, (right - left - 1) // 2)  # Pillow rejects wider corners
+            px = self.unit
+            left = self.pad + round(piece.x - piece.lead) - origin - 4 * px * piece.word_start
+            right = self.pad + round(piece.x + piece.width) - origin + 4 * px * piece.word_end
+            radius = min(10 * px, (right - left - 1) // 2)  # Pillow rejects wider corners
+            top, bottom = self.pad + 4 * px, self.pad + self.row_h - 6 * px
             ImageDraw.Draw(mask).rounded_rectangle(
-                [left * scale, (PAD + 4) * scale, right * scale - 1, (PAD + self.row_h - 6) * scale],
+                [left * scale, top * scale, right * scale - 1, bottom * scale],
                 radius=radius * scale,
                 fill=255,
                 corners=(piece.round_left, piece.round_right, piece.round_right, piece.round_left),
@@ -493,30 +393,9 @@ class Renderer:
                 (0, 0),
                 mask.resize(size, Image.Resampling.BOX),  # keeps joined edges seamless
             )
-            if piece.device:
-                _draw_pattern(
-                    ImageDraw.Draw(img),
-                    left + (3 if piece.round_left else 0),
-                    right - (3 if piece.round_right else 0),
-                    PAD + self.row_h - 2,
-                    WORDPLAY[piece.device][0],
-                    (*self.text_rgb, 255),
-                    phase=origin - PAD,
-                )
         fill = (14, 14, 16, 255) if boxed else (*self.text_rgb, 255)
-        ImageDraw.Draw(img).text((PAD + frac, PAD + 8), piece.text, font=self.font, fill=fill)
+        ImageDraw.Draw(img).text((self.pad + frac, self.pad + 8 * self.unit), piece.text, font=self.font, fill=fill)
         return img
-
-    def _draw_glow(self, piece: Piece) -> Image.Image:
-        """Blurred halo in the syllable's rhyme color."""
-        size = (math.ceil(piece.width) + 2 * GLOW_PAD, self.row_h + 2 * GLOW_PAD)
-        mask = Image.new("L", size, 0)
-        ImageDraw.Draw(mask).rectangle(
-            [GLOW_PAD - 6, GLOW_PAD - 4, size[0] - GLOW_PAD + 6, size[1] - GLOW_PAD + 2], fill=255
-        )
-        glow = Image.new("RGBA", size, (*_hex_to_rgb(piece.color), 0))
-        glow.putalpha(mask.filter(ImageFilter.GaussianBlur(GLOW_PAD / 3)))
-        return glow
 
     def _stamp(self, target: Image.Image, piece: Piece, sprite: Image.Image) -> None:
         target.alpha_composite(sprite, (math.floor(piece.x), 0))
@@ -544,31 +423,6 @@ class Renderer:
             self._stamp(row.settled, piece, self._sprite(piece))
             row.settled_count += 1
 
-    def _echo(self, piece: Piece, t: float) -> float:
-        """How strongly a finished syllable is lit by the one answering it, 0..1."""
-        best = 0.0
-        for time in piece.answered:
-            age = t - time
-            if 0 <= age < ECHO_SEC:
-                best = max(best, min(1.0, age / 0.06) * (1 - age / ECHO_SEC) ** 1.3)
-        return best
-
-    def _background(self, t: float) -> Image.Image:
-        """The backdrop, lit by the color of the latest end rhyme."""
-        landed = [p for p in self.endings if p.start <= t]
-        if not landed:
-            return self.bg.copy()
-        new = _hex_to_rgb(landed[-1].color)
-        old = _hex_to_rgb(landed[-2].color) if len(landed) > 1 else None
-        u = min(1.0, (t - landed[-1].start) / TINT_SEC)
-        u = u * u * (3 - 2 * u)
-        mask = self.tint_mask
-        if old is None:
-            mask = mask.point([int(v * u) for v in range(256)])
-            old = new
-        rgb = tuple(round(a + (b - a) * u) for a, b in zip(old, new))
-        return Image.composite(Image.new("RGB", self.bg.size, rgb), self.bg, mask)
-
     def _layout(self, t: float) -> list[tuple[Row, float, float, float]]:
         """(row, top, scale, done) for each row on screen at time t.
 
@@ -582,7 +436,7 @@ class Renderer:
         y = self.focus_y - sum(d * h for d, h in zip(done, heights))
         placed = []
         for row, height, scale, d in zip(self.rows, heights, scales, done):
-            if y + height + PAD > self.header_h and y - PAD < self.bottom:
+            if y + height + self.pad > self.header_h and y - self.pad < self.bottom:
                 placed.append((row, y, scale, d))
             y += height
         return placed
@@ -605,54 +459,34 @@ class Renderer:
             small = row.resting[resting]
             frame.paste(small, (round(left), round(top)), small)
         else:
-            # Moving: resample at the exact sub-pixel position so it glides
-            x0, y0 = math.floor(left), math.floor(top)
-            size = tuple(math.ceil(v * scale) + 1 for v in row.settled.size)
-            inv = 1 / scale
-            moving = row.settled.transform(
-                size,
-                Image.Transform.AFFINE,
-                (inv, 0, (x0 - left) * inv, 0, inv, (y0 - top) * inv),
-                Image.Resampling.BICUBIC,
-            )
+            # Moving: resample at the exact sub-pixel position so it glides. The first
+            # fraction of a pixel is skipped, which only trims the empty padding.
+            x0, y0 = math.ceil(left), math.ceil(top)
+            skip_x, skip_y = (x0 - left) / scale, (y0 - top) / scale
+            width, height = row.settled.size
+            size = int((width - skip_x) * scale), int((height - skip_y) * scale)
+            box = (skip_x, skip_y, skip_x + size[0] / scale, skip_y + size[1] / scale)
+            moving = row.settled.resize(size, Image.Resampling.BICUBIC, box=box)
             moving = _with_alpha(moving, 1 - (1 - PAST_ALPHA) * min(1.0, done))
             frame.paste(moving, (x0, y0), moving)
-
-    def _paste_glow(
-        self, frame: Image.Image, piece: Piece, x: float, y: float, scale: float, alpha: float
-    ) -> None:
-        if piece.glow is None:
-            piece.glow = self._draw_glow(piece)
-        glow = piece.glow
-        if scale < 0.998:
-            size = (round(glow.width * scale), round(glow.height * scale))
-            glow = glow.resize(size, Image.Resampling.BILINEAR)
-        glow = _with_alpha(glow, alpha)
-        corner = (round(x + (piece.x - GLOW_PAD) * scale), round(y - GLOW_PAD * scale))
-        frame.paste(glow, corner, glow)
 
     def _draw_row(
         self, frame: Image.Image, t: float, row: Row, y: float, scale: float, done: float
     ) -> None:
         if t < row.start and not self.prewritten:
             return
-        self._settle(row, t)
-        x = self.left
         # Top left of the row's bitmap, whose padding shrinks with it
-        left, top = x - PAD * scale, y - PAD * scale
-        finished = row.pieces[: row.settled_count]
-        landing = [p for p in row.pieces[row.settled_count :] if p.start <= t]
-        echoes = [(p, e) for p in finished if p.color and (e := self._echo(p, t)) > 0.02]
-
-        for piece in finished + landing:
-            age = t - piece.start
-            if piece.color and age < GLOW_SEC:
-                self._paste_glow(frame, piece, x, y, scale, 0.75 * (1 - age / GLOW_SEC) ** 2)
-        for piece, echo in echoes:
-            self._paste_glow(frame, piece, x, y, scale, 0.7 * echo)
-
+        left, top = self.left - self.pad * scale, y - self.pad * scale
         self._paste_row(frame, row, left, top, scale, done)
-        for piece in landing:
+        if row.scheme:
+            self._draw_letter(frame, row, y, scale, t)
+
+    def _draw_landing(self, frame: Image.Image, t: float, row: Row, y: float, scale: float) -> None:
+        """Draw the syllables being rapped right now over their row."""
+        left = self.left - self.pad * scale
+        for piece in row.pieces[row.settled_count :]:
+            if piece.start > t:
+                break
             u = (t - piece.start) / self._landing_sec(piece)
             if self.prewritten:
                 self._paste_swept(frame, piece, left, y, scale, u)
@@ -660,11 +494,6 @@ class Renderer:
                 start, overshoot = (0.5, 1.9) if piece.color else (0.8, 1.0)
                 size = start + (1 - start) * _ease_out_back(u, overshoot)
                 self._paste_scaled(frame, piece, left, y, scale, size, min(1.0, u / 0.3))
-        for piece, echo in echoes:
-            self._paste_scaled(frame, piece, left, y, scale, 1 + 0.06 * echo, min(1.0, echo * 1.6))
-
-        if row.scheme:
-            self._paste_badge(frame, row, y, scale, t)
 
     def _paste_swept(
         self, frame: Image.Image, piece: Piece, left: float, y: float, scale: float, u: float
@@ -672,34 +501,31 @@ class Renderer:
         """Draw the part of a syllable the color has crossed so far."""
         sprite = self._sprite(piece)
         # The box starts before the letters when it bridges the gap between two words
-        begin = PAD - piece.lead - 4
-        edge = begin + (sprite.width - PAD + 4 - begin) * min(1.0, u)
+        margin = 4 * self.unit
+        begin = self.pad - piece.lead - margin
+        edge = begin + (sprite.width - self.pad + margin - begin) * min(1.0, u)
         size = (max(1, round(edge * scale)), max(1, round(sprite.height * scale)))
         part = sprite.resize(size, Image.Resampling.BICUBIC, box=(0, 0, edge, sprite.height))
-        pos = (round(left + math.floor(piece.x) * scale), round(y - PAD * scale))
+        pos = (round(left + math.floor(piece.x) * scale), round(y - self.pad * scale))
         frame.paste(part, pos, part)
 
-    def _paste_badge(self, frame: Image.Image, row: Row, y: float, scale: float, t: float) -> None:
-        """The line's end-rhyme letter, which pops in when the line is finished."""
+    def _letter_strength(self, row: Row, t: float) -> float:
+        if not row.scheme:
+            return 0.0
         ending = next(p for p in reversed(row.pieces) if p.ends_line)
-        age = t - ending.start
-        if age < 0:
-            return
-        if row.badge is None:
-            side = 52
-            row.badge = Image.new("RGBA", (side, side), (0, 0, 0, 0))
-            draw = ImageDraw.Draw(row.badge)
-            ink = (235, 235, 240, 255) if self.dark else (30, 30, 34, 255)
-            draw.ellipse([2, 2, side - 3, side - 3], fill=ink)
-            paper = (20, 20, 24) if self.dark else (245, 245, 245)
-            draw.text((side / 2, side / 2), row.scheme, font=self.badge_font, fill=paper, anchor="mm")
-        echo = self._echo(ending, t)
-        size = max(1, round(52 * scale * _ease_out_back(min(1.0, age / 0.3), 1.9) * (1 + 0.2 * echo)))
-        badge = row.badge.resize((size, size), Image.Resampling.BICUBIC)
-        past = PAST_ALPHA + (1 - PAST_ALPHA) * max(echo, (scale - SIDE_SCALE) / (1 - SIDE_SCALE))
-        badge = _with_alpha(badge, min(1.0, past))
-        cx, cy = self.left - 50, y + self.row_h * scale / 2
-        frame.paste(badge, (round(cx - size / 2), round(cy - size / 2)), badge)
+        return max(0.0, min(1.0, (t - ending.start) / LETTER_SEC))
+
+    def _draw_letter(self, frame: Image.Image, row: Row, y: float, scale: float, t: float) -> None:
+        """The line's end-rhyme letter, which fades in when the line is finished."""
+        shown = self._letter_strength(row, t)
+        if shown > 0:
+            ImageDraw.Draw(frame).text(
+                (self.left - 46 * self.unit, y + self.row_h * scale / 2),
+                row.scheme,
+                font=self.letter_font,
+                fill=self._mix(0.45 * shown),
+                anchor="mm",
+            )
 
     def _paste_scaled(
         self,
@@ -724,24 +550,72 @@ class Renderer:
 
     def frame(self, t: float) -> Image.Image:
         """Draw the video at time t. Call with increasing t."""
+        band, top = self._draw_band(t)
+        frame = self._page.copy()
+        frame.paste(band, (0, top))
+        return frame
+
+    def frame_chunks(self, t: float) -> list[bytes | memoryview]:
+        """The same frame as raw RGB, without copying the parts that did not change."""
+        before = self._page
+        band, top = self._draw_band(t)
+        if self._page is not before:
+            self._page_bytes = memoryview(self._page.tobytes())
+        stride = self.width * 3
+        start, end = top * stride, (top + band.height) * stride
+        return [self._page_bytes[:start], band.tobytes(), self._page_bytes[end:]]
+
+    def _draw_band(self, t: float) -> tuple[Image.Image, int]:
+        """Bring the page up to date, then draw the strip of it where words are landing."""
         t += SYNC_LEAD_SEC - self.offset
-        frame = self._background(t)
+        rows = self._layout(t)
+        for row, *_ in rows:
+            if self.prewritten or t >= row.start:
+                self._settle(row, t)
+
+        # Most of the time only one syllable is changing: keep the rest of the page
+        state = [
+            (id(row), y, scale, done, row.settled_count, self._letter_strength(row, t))
+            for row, y, scale, done in rows
+        ]
+        if state != self._page_state:
+            self._page, self._page_state = self._draw_page(t, rows), state
+
+        landing = [
+            (row, y, scale)
+            for row, y, scale, _ in rows
+            if row.settled_count < len(row.pieces) and row.pieces[row.settled_count].start <= t
+        ]
+        top = max(0, int(min((y for _, y, _ in landing), default=0)) - self.pad)
+        bottom = int(max((y for _, y, _ in landing), default=0)) + self.row_h + 2 * self.pad
+        band = self._page.crop((0, top, self.width, min(bottom, self.height)))
+        for row, y, scale in landing:
+            self._draw_landing(band, t, row, y - top, scale)
+        return band, top
+
+    def _draw_page(self, t: float, rows: list[tuple[Row, float, float, float]]) -> Image.Image:
+        """Everything except the syllables being rapped."""
+        page = self.bg.copy()
+        for row, y, scale, done in rows:
+            self._draw_row(page, t, row, y, scale, done)
         fade_h = self.fade_in.height
-        top_box = (0, self.header_h, self.width, self.header_h + fade_h)
-        bottom_box = (0, self.bottom - fade_h, self.width, self.bottom)
-        top, bottom = frame.crop(top_box), frame.crop(bottom_box)
-        for row, y, scale, done in self._layout(t):
-            self._draw_row(frame, t, row, y, scale, done)
-        frame.paste(top, top_box, self.fade_in)
-        frame.paste(bottom, bottom_box, self.fade_out)
+        for top, fade in ((self.header_h, self.fade_in), (self.bottom - fade_h, self.fade_out)):
+            box = (0, top, self.width, top + fade_h)
+            page.paste(self.bg.crop(box), box, fade)
+        page.paste(self.header, (0, 0))
         if self.bottom < self.height:
             rest = (0, self.bottom, self.width, self.height)
-            frame.paste(self._background(t).crop(rest), rest)
-        frame.paste(self.header, (0, 0))
-        self._draw_legend(frame, t)
+            page.paste(self.bg.crop(rest), rest)
         if self.portrait is not None:
-            frame.paste(self.portrait, self.portrait_pos, self.portrait)
-        return frame
+            page.paste(self.portrait, self.portrait_pos, self.portrait)
+        return page
+
+
+def _gpu_encoder_works() -> bool:
+    """Try a short encode: ffmpeg lists NVENC even on machines without an NVIDIA GPU."""
+    cmd = ["ffmpeg", "-loglevel", "quiet", "-f", "lavfi", "-i", "color=s=640x360:d=0.1"]
+    cmd += ["-c:v", "h264_nvenc", "-f", "null", "-"]
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode == 0
 
 
 def render_video(
@@ -749,6 +623,7 @@ def render_video(
     out_path: Path,
     audio_path: Path | None = None,
     fps: int = 60,
+    encoder: str = "auto",
     **options: Any,
 ) -> None:
     """Render the video. `options` are passed on to `Renderer`."""
@@ -769,7 +644,15 @@ def render_video(
     if audio_path:
         cmd += ["-i", str(audio_path), "-c:a", "aac", "-b:a", "192k", "-shortest"]
         cmd += ["-af", f"afade=t=out:st={max(0.0, renderer.duration - 0.5):.3f}:d=0.5"]
-    cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18"]
+    # Without these tags players guess the color standard, and the palette shifts
+    tags = "setparams=color_primaries=bt709:color_trc=bt709"
+    cmd += ["-vf", f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,{tags}"]
+    cmd += ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+    if encoder == "gpu" or (encoder == "auto" and _gpu_encoder_works()):
+        cmd += ["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq"]
+        cmd += ["-rc", "vbr", "-cq", "19", "-b:v", "0"]
+    else:
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
     cmd += ["-movflags", "+faststart", str(out_path)]
 
     total_frames = math.ceil(renderer.duration * fps)
@@ -780,7 +663,8 @@ def render_video(
         assert proc.stdin is not None
         try:
             for i in range(total_frames):
-                proc.stdin.write(renderer.frame(i / fps).tobytes())
+                for chunk in renderer.frame_chunks(i / fps):
+                    proc.stdin.write(chunk)
                 if i % fps == 0:
                     print(f"\rRendering {i * 100 // total_frames:3d}%", end="", flush=True)
         except OSError:
@@ -805,7 +689,10 @@ def main() -> int:
     parser.add_argument("rhymes_json", type=Path, help="Path to Step 2 _rhymes.json")
     parser.add_argument("--audio", type=Path, help="Trimmed audio file (.mp3/.wav)")
     parser.add_argument("--image", type=Path, help="Optional artist portrait (.png/.jpg)")
-    parser.add_argument("--vertical", action="store_true", help="Render 1080x1920 vertical video")
+    parser.add_argument("--vertical", action="store_true", help="Render a vertical (9:16) video")
+    parser.add_argument(
+        "--resolution", choices=["4k", "1080p"], default="4k", help="Video size (default: 4k)"
+    )
     parser.add_argument("--theme", choices=["light", "dark"], default="light", help="Color theme")
     parser.add_argument(
         "--reveal",
@@ -821,8 +708,14 @@ def main() -> int:
         help="Shift lyrics in seconds: positive = later, negative = earlier",
     )
     parser.add_argument("--font", type=Path, help="Lyric font file (.ttf/.otf)")
-    parser.add_argument("--font-size", type=int, help="Lyric font size in pixels")
+    parser.add_argument("--font-size", type=int, help="Lyric font size in pixels at 1080p (default: 60)")
     parser.add_argument("--fps", type=int, default=60, help="Frames per second (default: 60)")
+    parser.add_argument(
+        "--encoder",
+        choices=["auto", "gpu", "cpu"],
+        default="auto",
+        help="Video encoder: an NVIDIA GPU when there is one (default), or force either",
+    )
     parser.add_argument("--out", type=Path, help="Output MP4 path")
     args = parser.parse_args()
 
@@ -837,6 +730,7 @@ def main() -> int:
             out_path,
             audio_path=args.audio,
             fps=args.fps,
+            encoder=args.encoder,
             image_path=args.image,
             vertical=args.vertical,
             dark=args.theme == "dark",
@@ -844,6 +738,7 @@ def main() -> int:
             font_path=args.font,
             font_size=args.font_size,
             offset=args.offset,
+            unit=2 if args.resolution == "4k" else 1,
         )
     except (RuntimeError, ValueError, FileNotFoundError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

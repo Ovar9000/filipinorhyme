@@ -1,9 +1,8 @@
 # filipinorhyme
 
-Turns a Filipino rap verse into a rhyme-highlight video. The lyrics are already written on a
+Turns a Filipino rap verse into a 4K rhyme-highlight video. The lyrics are already written on a
 white page, aligned left, and as each syllable is rapped its rhyme color sweeps over it in the
-middle of the screen. When a syllable answers an earlier rhyme, both light up together, and
-every finished line gets its end-rhyme letter (A, A, B, B...).
+middle of the screen. Every finished line gets its end-rhyme letter (A, A, B, B...).
 
 ## Setup
 
@@ -53,13 +52,15 @@ cuts by time in place of `--lines`.
 
 | Option | Effect |
 | --- | --- |
-| `--vertical` | 1080x1920 for Reels, TikTok and Shorts |
+| `--vertical` | 2160x3840 for Reels, TikTok and Shorts |
+| `--resolution 1080p` | Smaller and faster to render than 4K |
 | `--theme dark` | Dark background |
 | `--image artist.png` | Portrait beside the lyrics, or below them when vertical |
 | `--reveal appear` | Hide the lyrics until each word is rapped |
 | `--offset 0.2` | Shift lyrics later by 0.2 s (negative for earlier) |
 | `--font`, `--font-size` | Change the lyric font |
 | `--fps 30` | Faster render, less smooth (default 60) |
+| `--encoder cpu` | Encode without the GPU. By default an NVIDIA GPU is used when there is one |
 
 ## How it works
 
@@ -69,13 +70,14 @@ cuts by time in place of `--lines`.
   - *Length*: multisyllabic rhymes across words, such as "huwag kang matakot magkamali" and
     "huwag kang masyadong magmadali". Rare sounds count for more than the common "a".
   - *Position*: end rhymes form the A/B/C scheme; the others are internal rhymes.
-  - *Wordplay*: underlined in the video, with a legend that lights up as each one lands.
-    - Homophones (solid line): "tulang" / "'to lang", or a word with two meanings coming back in
+  - *Wordplay*: highlighted like any other rhyme, and listed by kind in the report.
+    - Homophones: "tulang" / "'to lang", or a word with two meanings coming back in
       another form, such as "suka" (vinegar) / "naisuka" (vomited).
-    - Mosaic rhymes (dashes): one word against several, such as "susmariya" / "bus, tamiya".
-    - Tense rhymes (dots): verbs in the same tense ("tutulungan, tutulugan, tututukan") or one
+    - Mosaic rhymes: one word against several, such as "susmariya" / "bus, tamiya". Between
+      neighbouring lines the vowel melody is enough: "nangangamusta" / "ka nang naroon sa".
+    - Tense rhymes: verbs in the same tense ("tutulungan, tutulugan, tututukan") or one
       verb in two tenses ("madapa" / "madadapa").
-  - *Time*: each syllable is linked to the earlier ones it answers, which drives the echo.
+  - *Time*: each syllable is linked to the earlier ones it answers.
 
   Sounds follow Tagalog *tugma*: final consonants rhyme within their family (b, d, g, k, p, t or
   m, n, ng). English is matched by spelling, so English-heavy verses are less accurate.

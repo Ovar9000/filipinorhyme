@@ -8,8 +8,7 @@
   (rhyme_families.py).
 - Wordplay: homophones, mosaic rhymes (one word against several) and verbs rhymed
   through their tense (rhyme_devices.py).
-- Time: every syllable remembers which earlier ones it answers, so the video can
-  light them up together.
+- Time: every syllable remembers which earlier ones it answers.
 """
 
 from __future__ import annotations
@@ -53,7 +52,6 @@ VOWEL_NAMES = {"a": "a", "i": "i/e", "u": "o/u"}
 
 TOKEN_RE = re.compile(r"([A-Za-zÀ-ÿ0-9']+)|([^A-Za-zÀ-ÿ0-9']+)")
 VOWELS = set("aeiou")
-DEVICE_KINDS = ("homophone", "tense", "mosaic")  # rarest first: it wins when they overlap
 CHAIN_WINDOW = 4  # multisyllabic rhymes are only heard a few lines apart
 
 # Tagalog words whose final 'e' is pronounced (English loans drop it: 'game').
@@ -244,7 +242,7 @@ def analyze_rhymes(payload: dict[str, Any], window_lines: int = 6) -> dict[str, 
                 separator = text if text in (" ", "-") else ","
                 continue
             syllables = [
-                {**syl, "rhyme_span": None, "color": None, "answers": [], "device": None}
+                {**syl, "rhyme_span": None, "color": None, "answers": []}
                 for syl in syllabify_word(text)
             ]
             spoken = [
@@ -275,12 +273,6 @@ def analyze_rhymes(payload: dict[str, Any], window_lines: int = 6) -> dict[str, 
             sounds.setdefault(sound, {})[texts[syl]] = None
     for syl, earlier in answers.items():
         entry(syl)["answers"] = sorted([s.line, s.token, s.index] for s in earlier)
-
-    for kind in reversed(DEVICE_KINDS):
-        for device in devices:
-            if device.kind == kind:
-                for syl in device.first + device.second:
-                    entry(syl)["device"] = kind
 
     scheme = _end_scheme(families, len(lines))
     out_lines = [
@@ -320,7 +312,6 @@ def analyze_rhymes(payload: dict[str, Any], window_lines: int = 6) -> dict[str, 
                     "lines": [d.first[0].line + 1, d.second[0].line + 1],
                     "phrases": [_phrase(d.first, texts), _phrase(d.second, texts)],
                     "note": d.note,
-                    "lands_on": [d.second[-1].line, d.second[-1].token, d.second[-1].index],
                 }
                 for d in devices
             ],
