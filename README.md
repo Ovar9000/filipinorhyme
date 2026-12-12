@@ -1,9 +1,9 @@
 # filipinorhyme
 
-Turns a Filipino rap verse into a rhyme-highlight video. The lyrics are already written on the
-page, and as each syllable is rapped its rhyme color sweeps over it in the middle of the
-screen. When a syllable answers an earlier rhyme, both light up together, and every finished
-line gets its end-rhyme letter (A, A, B, B...).
+Turns a Filipino rap verse into a rhyme-highlight video. The lyrics are already written on a
+white page, aligned left, and as each syllable is rapped its rhyme color sweeps over it in the
+middle of the screen. When a syllable answers an earlier rhyme, both light up together, and
+every finished line gets its end-rhyme letter (A, A, B, B...).
 
 ## Setup
 

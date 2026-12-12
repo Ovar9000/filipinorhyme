@@ -146,6 +146,8 @@ def _load_font(size: int, weight: str, override: Path | None = None) -> ImageFon
 
 def _make_radial_bg(width: int, height: int, center: RGB, edge: RGB) -> Image.Image:
     """Radial gradient with a little grain, which hides 8-bit color banding."""
+    if center == edge:
+        return Image.new("RGB", (width, height), center)
     mask = Image.radial_gradient("L").resize((width, height), Image.Resampling.BICUBIC)
     # radial_gradient reaches 255 in the corners
     mask = mask.point([int(255 * min(1.0, v / 255) ** 1.6) for v in range(256)])
@@ -277,17 +279,14 @@ class Renderer:
         self.badge_font = _load_font(30, "bold")
         self.ascent, self.descent = self.font.getmetrics()
         self.row_h = self.ascent + self.descent + 18
-        margin = 84 if vertical else 130  # leaves room for the end-rhyme letters
-
+        # The area lyrics may use, with the end-rhyme letters in the left margin.
+        # A portrait takes its share of it.
+        self.left, self.right = (104, self.width - 56) if vertical else (150, self.width - 110)
         self.bg = self._draw_background(data, dark)
-        # The area lyrics may use; a portrait takes its share of it
-        self.left, self.right = margin, self.width - margin
         self.bottom = self.height
         self.portrait: Image.Image | None = None
         if image_path:
-            self._place_portrait(image_path, vertical, margin)
-        self.center_x = (self.left + self.right) / 2
-
+            self._place_portrait(image_path, vertical)
         self.rows: list[Row] = []
         self._build_rows(raw_lines)
         self.endings = [p for row in self.rows for p in row.pieces if p.ends_line and p.color]
@@ -301,7 +300,7 @@ class Renderer:
         self.fade_out = Image.linear_gradient("L").resize((self.width, fade_h))
         self.fade_in = self.fade_out.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
         self.header = self.bg.crop((0, 0, self.width, self.header_h))
-        self.tint_mask = self._draw_tint_mask(0.34 if dark else 0.42)
+        self.tint_mask = self._draw_tint_mask(0.34 if dark else 0.26)
 
     def _build_rows(self, raw_lines: list[dict[str, Any]]) -> None:
         placed: dict[tuple[int, int, int], Piece] = {}
@@ -337,17 +336,23 @@ class Renderer:
         bg = _make_radial_bg(
             self.width,
             self.height,
-            center=(38, 40, 47) if dark else (222, 224, 226),
-            edge=(14, 15, 18) if dark else (160, 163, 168),
+            center=(38, 40, 47) if dark else (255, 255, 255),
+            edge=(14, 15, 18) if dark else (255, 255, 255),
         )
         draw = ImageDraw.Draw(bg)
-        draw.rectangle([0, 0, self.width, self.header_h - 1], fill=(0, 0, 0))
+        bar, ink, rule = (
+            ((0, 0, 0), (245, 245, 245), (0, 0, 0))
+            if dark
+            else ((255, 255, 255), (16, 16, 18), (222, 223, 226))
+        )
+        draw.rectangle([0, 0, self.width, self.header_h - 1], fill=bar)
+        draw.line([0, self.header_h - 2, self.width, self.header_h - 2], fill=rule, width=2)
         draw.text(
-            (self.width // 2, self.header_h // 2),
+            (self.left, self.header_h // 2),
             " - ".join(t for t in (data.get("artist"), data.get("track")) if t),
             font=_load_font(28, "bold"),
-            fill=(245, 245, 245),
-            anchor="mm",
+            fill=ink,
+            anchor="lm",
         )
         return bg
 
@@ -359,12 +364,15 @@ class Renderer:
         blob = blob.point(
             [int(255 * strength * max(0.0, 1 - (255 - v) / 178) ** 1.5) for v in range(256)]
         )
+        # Grain inside the light only, so it has no bands and the page stays clean
+        grainy = ImageChops.add(blob, Image.effect_noise(size, 4), scale=1, offset=-128)
+        blob = Image.composite(grainy, blob, blob.point([255 * (v > 3) for v in range(256)]))
         mask = Image.new("L", (self.width, self.height), 0)
         center_y = self.focus_y + self.row_h // 2
-        mask.paste(blob, (int(self.center_x) - size[0] // 2, center_y - size[1] // 2))
+        mask.paste(blob, (int(self.width * 0.35) - size[0] // 2, center_y - size[1] // 2))
         return mask
 
-    def _place_portrait(self, path: Path, vertical: bool, margin: int) -> None:
+    def _place_portrait(self, path: Path, vertical: bool) -> None:
         """Fit the portrait where it cannot cover the lyrics."""
         img = Image.open(path).convert("RGBA")
         box_w, box_h = (
@@ -380,7 +388,7 @@ class Renderer:
         if vertical:
             self.bottom = self.portrait_pos[1]
         else:
-            self.right = x - margin
+            self.right = x - 60
 
     def _blank(self, row: Row) -> Image.Image:
         size = (math.ceil(row.width) + 2 * PAD + 2, self.row_h + 2 * PAD)
@@ -548,7 +556,7 @@ class Renderer:
         if t < row.start and not self.prewritten:
             return
         self._settle(row, t)
-        x = self.center_x - row.width * scale / 2
+        x = self.left
         # Top left of the row's bitmap, whose padding shrinks with it
         left, top = x - PAD * scale, y - PAD * scale
         finished = row.pieces[: row.settled_count]
@@ -609,7 +617,7 @@ class Renderer:
         badge = row.badge.resize((size, size), Image.Resampling.BICUBIC)
         past = PAST_ALPHA + (1 - PAST_ALPHA) * max(echo, (scale - SIDE_SCALE) / (1 - SIDE_SCALE))
         badge = _with_alpha(badge, min(1.0, past))
-        cx, cy = self.right + 42, y + self.row_h * scale / 2
+        cx, cy = self.left - 50, y + self.row_h * scale / 2
         frame.paste(badge, (round(cx - size / 2), round(cy - size / 2)), badge)
 
     def _paste_scaled(

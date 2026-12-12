@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from PIL import ImageChops
+from PIL import Image, ImageChops
 
 from analyze_rhymes import analyze_rhymes, syllabify_word
 from get_audio import line_range_times, slice_lyrics_json
@@ -159,6 +159,23 @@ def test_lyrics_are_prewritten_and_current_row_is_centered():
         middle = (renderer.header_h + renderer.height) / 2
         assert scale == pytest.approx(1, abs=0.01)
         assert top + renderer.row_h / 2 == pytest.approx(middle, abs=3)
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+def test_light_theme_is_white_and_rows_share_a_left_edge(vertical):
+    renderer = Renderer(
+        analyze_rhymes(make_lyrics("isa", "dalawa tatlo apat", "lima")), vertical=vertical
+    )
+    before = renderer.frame(-0.5)  # nothing rapped yet
+    page = renderer.bg.crop((0, renderer.header_h, renderer.width, renderer.height))
+    assert page.getextrema() == ((255, 255),) * 3
+    edges = []
+    for _, y, scale, _ in renderer._layout(-0.5):
+        band = before.crop((0, round(y), renderer.width, round(y + renderer.row_h * scale)))
+        white = Image.new("RGB", band.size, (255, 255, 255))
+        edges.append(ImageChops.difference(band, white).getbbox()[0])
+    assert len(edges) == 3
+    assert all(abs(edge - renderer.left) <= 8 for edge in edges)
 
 
 def test_appear_mode_hides_words_until_rapped():
