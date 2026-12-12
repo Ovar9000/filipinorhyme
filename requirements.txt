@@ -1,0 +1,2 @@
+Pillow>=10.1
+yt-dlp  # only needed for get_audio.py --query

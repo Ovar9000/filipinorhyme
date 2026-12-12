@@ -1,0 +1,21 @@
+# Generated or downloaded per song. Audio and lyrics are copyrighted: keep them local.
+/audio/
+/lyrics/
+/output/
+*.mp3
+*.wav
+*.m4a
+*.mp4
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
