@@ -15,6 +15,7 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
+from audio_rhyme import onset_sim, rime_sim, vowel_sim
 from rhyme_chains import Sound, sound_of
 from rhyme_families import (
     FUNCTION_WORDS,
@@ -35,6 +36,16 @@ MIN_WHOLE_MOSAIC = 7.0
 MIN_MELODY = 4  # syllables
 VOICELESS = str.maketrans("dgbz", "tkps")
 MAX_MOSAIC = 6  # syllables
+
+# Audio-first device thresholds (empirically calibrated on unseen val artists + flagship audit)
+AUDIO_HOMO_RIME = 0.88
+AUDIO_HOMO_ONSET = 0.82
+AUDIO_HOMO_COMBINED = 0.88
+AUDIO_MOSAIC_RIME = 0.82
+AUDIO_MOSAIC_VOWEL = 0.72
+AUDIO_ALLIT_ONSET = 0.88
+AUDIO_HOLO_RIME = 0.78
+AUDIO_HOLO_ONSET = 0.62
 
 # Roots whose spelling hides two unrelated meanings
 TWO_MEANINGS = {
@@ -176,20 +187,63 @@ class _Verse:
         return score + (1.0 if a.spoken[:1] == b.spoken[:1] else 0.0)
 
 
+def _audio_unit_eq(a: _Unit, b: _Unit) -> bool:
+    """True when two syllables sound homophonous (both spoken rime AND onset match)."""
+    aa, bb = a.syllable.audio, b.syllable.audio
+    if aa is not None and bb is not None:
+        rs = rime_sim(aa, bb)
+        os_ = onset_sim(aa, bb)
+        return rs >= AUDIO_HOMO_RIME and os_ >= AUDIO_HOMO_ONSET and 0.5 * (rs + os_) >= AUDIO_HOMO_COMBINED
+    return a.spoken == b.spoken
+
+
+def _audio_same_sound(a: _Unit, b: _Unit) -> bool:
+    aa, bb = a.syllable.audio, b.syllable.audio
+    if aa is not None and bb is not None:
+        return rime_sim(aa, bb) >= AUDIO_MOSAIC_RIME
+    return a.sound == b.sound
+
+
+def _audio_same_vowel(a: _Unit, b: _Unit) -> bool:
+    aa, bb = a.syllable.audio, b.syllable.audio
+    if aa is not None and bb is not None:
+        return max(vowel_sim(aa, bb), rime_sim(aa, bb)) >= AUDIO_MOSAIC_VOWEL
+    return a.sound.vowel == b.sound.vowel
+
+
 def _homophones(verse: _Verse) -> list[Device]:
-    """Runs that sound exactly alike but are not the same words."""
-    ends: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    """Runs that sound alike (by spoken audio when available, else spelling) across different words."""
+    has_audio = any(u.syllable.audio is not None for line in verse.units for u in line)
+    if not has_audio:
+        ends: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        found = []
+        for line, units in enumerate(verse.units):
+            for at, unit in enumerate(units):
+                if not unit.ends_word:
+                    continue
+                for other_line, other_at in ends[unit.spoken]:
+                    if line - other_line > HOMOPHONE_LINES:
+                        continue
+                    if pair := _same_sound(verse, (other_line, other_at), (line, at)):
+                        found.append(pair)
+                ends[unit.spoken].append((line, at))
+        return found
+
+    # Audio-first homophones: compare spoken rime + spoken onset across word endings!
     found = []
+    seen_ends: list[tuple[int, int, _Unit]] = []
     for line, units in enumerate(verse.units):
         for at, unit in enumerate(units):
             if not unit.ends_word:
                 continue
-            for other_line, other_at in ends[unit.spoken]:
+            for other_line, other_at, other_u in reversed(seen_ends):
                 if line - other_line > HOMOPHONE_LINES:
+                    break
+                if not _audio_unit_eq(other_u, unit):
                     continue
                 if pair := _same_sound(verse, (other_line, other_at), (line, at)):
                     found.append(pair)
-            ends[unit.spoken].append((line, at))
+            seen_ends.append((line, at, unit))
     return found
 
 
@@ -199,7 +253,7 @@ def _same_sound(verse: _Verse, a: tuple[int, int], b: tuple[int, int]) -> Device
     length = 0
     while length <= min(a[1], b[1]) and length < 6:
         x, y = units_a[a[1] - length], units_b[b[1] - length]
-        if x.spoken != y.spoken or (a[0] == b[0] and a[1] >= b[1] - length):
+        if not _audio_unit_eq(x, y) or (a[0] == b[0] and a[1] >= b[1] - length):
             return None
         length += 1
         if not (x.starts_word or y.starts_word):
@@ -311,12 +365,15 @@ def _vowel_mosaic(a: list[_Unit], b: list[_Unit], verse: _Verse) -> Device | Non
     The endings inside may differ, so it takes four syllables, a tune that changes (a-a-u-a, not
     a-a-a-a), one word on one side and whole words on the other to carry the rhyme.
     """
-    if coda_match(a[-1].syllable.coda, b[-1].syllable.coda) < 0.8:
+    if a[-1].syllable.audio is not None and b[-1].syllable.audio is not None:
+        if rime_sim(a[-1].syllable.audio, b[-1].syllable.audio) < AUDIO_MOSAIC_RIME:
+            return None
+    elif coda_match(a[-1].syllable.coda, b[-1].syllable.coda) < 0.8:
         return None
     best = None
     for length in range(1, min(len(a), len(b), MAX_MOSAIC) + 1):
         x, y = a[-length], b[-length]
-        if x.sound.vowel != y.sound.vowel:
+        if not _audio_same_vowel(x, y):
             break
         run_a, run_b = a[-length:], b[-length:]
         words_a, words_b = verse.words_of(run_a), verse.words_of(run_b)
@@ -335,7 +392,10 @@ def _vowel_mosaic(a: list[_Unit], b: list[_Unit], verse: _Verse) -> Device | Non
 def _best_mosaic(
     verse: _Verse, a: list[_Unit], b: list[_Unit], limit: int
 ) -> tuple[float, Device] | None:
-    if not _same_ending(a[-1].syllable.coda, b[-1].syllable.coda):
+    if a[-1].syllable.audio is not None and b[-1].syllable.audio is not None:
+        if rime_sim(a[-1].syllable.audio, b[-1].syllable.audio) < AUDIO_MOSAIC_RIME:
+            return None
+    elif not _same_ending(a[-1].syllable.coda, b[-1].syllable.coda):
         return None
     score, best = 0.0, None
     opened = False  # reached a looser first syllable
@@ -343,10 +403,10 @@ def _best_mosaic(
         x, y = a[-length], b[-length]
         if opened:
             break
-        if x.sound != y.sound:
+        if not _audio_same_sound(x, y):
             # Every syllable has to line up. Only the first may be looser, when both
             # phrases start there: 'ang gilid' / 'makitid'
-            opened = x.sound.vowel == y.sound.vowel and x.starts_word and y.starts_word
+            opened = _audio_same_vowel(x, y) and x.starts_word and y.starts_word
             if length < 3 or not opened:
                 break
         score += verse.bits(x, y)
@@ -442,6 +502,92 @@ def _tense_name(form: VerbForm) -> str:
     return " or ".join(ASPECT_NAMES[a] for a in form.aspect.split("/"))
 
 
+def _audio_holorhymes(verse: _Verse) -> list[Device]:
+    """Near full-line / full-clause phonetic twins heard across neighbouring bars."""
+    found = []
+    for later in range(1, len(verse.units)):
+        ub = verse.units[later]
+        if len(ub) < 5 or any(u.syllable.audio is None for u in ub):
+            continue
+        for earlier in range(max(0, later - 2), later):
+            ua = verse.units[earlier]
+            if len(ua) < 5 or any(u.syllable.audio is None for u in ua):
+                continue
+            # Slide the shorter line along the longer line looking for >=5-syl high-similarity coverage
+            best: tuple[float, list[_Unit], list[_Unit]] | None = None
+            for shift in range(-(len(ua) - 5), len(ub) - 4):
+                i = max(0, -shift)
+                while i < len(ua) and i + shift < len(ub):
+                    start = i
+                    while (
+                        i < len(ua)
+                        and i + shift < len(ub)
+                        and rime_sim(ua[i].syllable.audio, ub[i + shift].syllable.audio) >= AUDIO_HOLO_RIME  # type: ignore[arg-type]
+                    ):
+                        i += 1
+                    end = i
+                    while end > start and not (ua[end - 1].ends_word and ub[end - 1 + shift].ends_word):
+                        end -= 1
+                    length = end - start
+                    if length >= 5 and length >= 0.65 * min(len(ua), len(ub)):
+                        ra, rb = ua[start:end], ub[start + shift : end + shift]
+                        wa = [w.text for w in verse.words_of(ra)]
+                        wb = [w.text for w in verse.words_of(rb)]
+                        # Must mostly use different words (not a repeated chorus line!)
+                        overlap = len(set(wa) & set(wb)) / max(1, min(len(wa), len(wb)))
+                        mean_r = sum(rime_sim(x.syllable.audio, y.syllable.audio) for x, y in zip(ra, rb)) / length  # type: ignore[arg-type]
+                        mean_o = sum(onset_sim(x.syllable.audio, y.syllable.audio) for x, y in zip(ra, rb)) / length  # type: ignore[arg-type]
+                        if overlap < 0.5 and mean_r >= 0.72 and mean_o >= AUDIO_HOLO_ONSET:
+                            sc = length * (0.6 * mean_r + 0.4 * mean_o)
+                            if best is None or sc > best[0]:
+                                best = (sc, ra, rb)
+                    i = max(i, start) + 1
+            if best is not None:
+                _, ra, rb = best
+                found.append(
+                    Device("holorhyme", [u.syllable for u in ra], [u.syllable for u in rb], f"{len(ra)} syllables, full-clause echo")
+                )
+    return found
+
+
+def _audio_alliteration(verse: _Verse) -> list[Device]:
+    """Runs of >=3 nearby content words sharing the same spoken initial onset."""
+    starts: list[tuple[int, _Unit, Word]] = []
+    for li, units in enumerate(verse.units):
+        for u in units:
+            if not u.starts_word or u.syllable.audio is None:
+                continue
+            w = verse.lines[li][u.word]
+            if _is_filler(w) or len(w.text) < 3:
+                continue
+            # Require a real consonant onset (skip vowel-initial words)
+            if not re.match(r"[^aeiou]", w.text.strip("'")):
+                continue
+            starts.append((li, u, w))
+
+    found: list[Device] = []
+    used: set[Syllable] = set()
+    for i, (li, ui, wi) in enumerate(starts):
+        if ui.syllable in used:
+            continue
+        cluster = [(li, ui, wi)]
+        for j in range(i + 1, len(starts)):
+            lj, uj, wj = starts[j]
+            if lj - li > 1:
+                break
+            if wj.text == wi.text or uj.syllable in used:
+                continue
+            if onset_sim(ui.syllable.audio, uj.syllable.audio) >= AUDIO_ALLIT_ONSET and onset_sim(cluster[-1][1].syllable.audio, uj.syllable.audio) >= AUDIO_ALLIT_ONSET - 0.04:  # type: ignore[arg-type]
+                cluster.append((lj, uj, wj))
+        distinct_words = {w.text for _, _, w in cluster}
+        if len(distinct_words) >= 3:
+            for _, u, _ in cluster:
+                used.add(u.syllable)
+            syls = [u.syllable for _, u, _ in cluster]
+            found.append(Device("alliteration", [syls[0]], syls[1:], f"{len(cluster)} spoken onsets"))
+    return found
+
+
 def find_devices(
     lines: list[list[Word]], texts: dict[Syllable, str], families: list[list[Tail]]
 ) -> list[Device]:
@@ -449,6 +595,7 @@ def find_devices(
     verse = _Verse(lines, texts)
     devices = _homophones(verse) + _double_meanings(verse) + _tenses(verse)
     devices += _mosaics(verse) + _family_mosaics(families)
+    devices += _audio_holorhymes(verse) + _audio_alliteration(verse)
     unique: dict[tuple, Device] = {}
     for device in devices:
         unique.setdefault((device.kind, tuple(device.first[-1:]), tuple(device.second[-1:])), device)

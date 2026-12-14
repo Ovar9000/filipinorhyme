@@ -66,8 +66,8 @@ def isolate_vocals(mix: Any, device: str) -> Any:
         chunk = mix[:, start : start + size]
         length = chunk.shape[1]
         padded = torch.nn.functional.pad((chunk - mean) / scale, (0, size - length))
-        with torch.inference_mode():
-            stem = model(padded[None].to(device))[0, vocals].cpu()[:, :length]
+        with torch.inference_mode(), torch.amp.autocast("cuda", enabled=(device == "cuda"), dtype=torch.float16):
+            stem = model(padded[None].to(device))[0, vocals].float().cpu()[:, :length]
         window = torch.ones(length)
         if start > 0:
             window[: min(overlap, length)] = fade[: min(overlap, length)]
@@ -78,8 +78,14 @@ def isolate_vocals(mix: Any, device: str) -> Any:
     return out / weight.clamp(min=1e-6) * scale
 
 
-def letter_probabilities(wave: Any, device: str) -> tuple[Any, float]:
-    """Log-probability of each letter over time. Returns (frames x letters, frame_sec)."""
+def letter_probabilities(
+    wave: Any, device: str, capture_layers: tuple[int, ...] = ()
+) -> tuple[Any, float, dict[int, Any]]:
+    """Log-probability of each letter over time, plus optional intermediate MMS_FA layers.
+
+    Returns (frames x letters, frame_sec, {layer_idx: [frames, 1024] fp16}).
+    Capturing intermediate layers piggybacks on the same forward pass at zero extra model cost.
+    """
     import torch
     from torchaudio.pipelines import MMS_FA
 
@@ -87,17 +93,26 @@ def letter_probabilities(wave: Any, device: str) -> tuple[Any, float]:
     hop = 320  # the model emits one frame per 20 ms
     size, context = 20 * ALIGNER_RATE, 2 * ALIGNER_RATE
     frames = []
+    captured: dict[int, list[Any]] = {li: [] for li in capture_layers}
     for start in range(0, wave.shape[1], size):
         left = max(0, start - context)
         chunk = wave[:, left : start + size + context]
         if chunk.shape[1] < ALIGNER_RATE // 2:
             break
-        with torch.inference_mode():
-            emission = model(chunk.to(device))[0][0].log_softmax(-1).cpu()
-        # Drop the context frames: they only helped the model hear the edges
         first = (start - left) // hop
-        frames.append(emission[first : first + size // hop])
-    return torch.cat(frames), hop / ALIGNER_RATE
+        n_keep = size // hop
+        with torch.inference_mode(), torch.amp.autocast("cuda", enabled=(device == "cuda"), dtype=torch.float16):
+            if capture_layers:
+                feats, _ = model.extract_features(chunk.to(device))
+                emission = model.model.aux(feats[-1])[0].float().log_softmax(-1).cpu()
+                for li in capture_layers:
+                    captured[li].append(feats[li][0, first : first + n_keep].half().cpu())
+            else:
+                emission = model(chunk.to(device))[0][0].float().log_softmax(-1).cpu()
+        # Drop the context frames: they only helped the model hear the edges
+        frames.append(emission[first : first + n_keep])
+    layer_tensors = {li: torch.cat(chunks, dim=0) for li, chunks in captured.items()}
+    return torch.cat(frames), hop / ALIGNER_RATE, layer_tensors
 
 
 def align_lines(lines: list[dict[str, Any]], log_probs: Any, frame_sec: float) -> list[float]:
@@ -166,12 +181,20 @@ def align(audio: Path, payload: dict[str, Any]) -> dict[str, Any]:
     print("Aligning lyrics to the vocals...")
     voice = resample(vocals.mean(0, keepdim=True), SEPARATOR_RATE, ALIGNER_RATE)
     voice = (voice - voice.mean()) / (voice.std() + 1e-8)
-    log_probs, frame_sec = letter_probabilities(voice, device)
+
+    import audio_rhyme
+
+    capture = (12, 15, 16, 17, 18, 19, 20) if audio_rhyme.MODEL_PATH.exists() else ()
+    log_probs, frame_sec, mms_layers = letter_probabilities(voice, device, capture_layers=capture)
 
     old_starts = [line.get("start_sec") for line in payload["lines"]]
     confidence = align_lines(payload["lines"], log_probs, frame_sec)
     for line, score in zip(payload["lines"], confidence):
         line["confidence"] = round(score, 3)
+
+    if mms_layers:
+        print("Extracting spoken rhyme features from vocal delivery...")
+        audio_rhyme.attach_audio_features(payload, voice, mms_layers, device=device)
 
     shifts = sorted(
         line["start_sec"] - old

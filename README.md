@@ -60,33 +60,37 @@ cuts by time in place of `--lines`.
 | `--offset 0.2` | Shift lyrics later by 0.2 s (negative for earlier) |
 | `--font`, `--font-size` | Change the lyric font |
 | `--fps 30` | Faster render, less smooth (default 60) |
+| `--no-zoom` | Skip the outro zoom-out overview of the full highlighted verse |
 | `--encoder cpu` | Encode without the GPU. By default an NVIDIA GPU is used when there is one |
 
 ## How it works
 
-- **Rhymes** are analyzed in five dimensions, and `analyze_rhymes.py` prints a report on each:
-  - *Sound*: the hue is the vowel (a = warm, i/e = blue to violet, o/u = green) and the shade is
-    the ending. Same color means a full rhyme, same hue means the vowels match.
+- **Rhymes** are analyzed **audio-first** (when aligned with `align_lyrics.py`) and fall back cleanly
+  to Tagalog *tugma* text rules when lyrics have no audio alignment. `analyze_rhymes.py` reports
+  every dimension:
+  - *Sound*: a compact neural audio-rime encoder (`models/audio_rhyme.pt`, ~5 MB) piggybacks on
+    the same Meta MMS forward pass used for forced alignment (zero extra speech model downloads)
+    to hear spoken vowels, codas, onsets, and delivery prominence directly from the isolated
+    vocals. That means word bending, slang, and English/Taglish loanwords are highlighted by how
+    they **actually sound** when rapped, and rhyming families share a consistent color.
   - *Length*: multisyllabic rhymes across words, such as "huwag kang matakot magkamali" and
-    "huwag kang masyadong magmadali". Rare sounds count for more than the common "a".
+    "huwag kang masyadong magmadali", scored by acoustic rarity bits.
   - *Position*: end rhymes form the A/B/C scheme; the others are internal rhymes.
   - *Wordplay*: highlighted like any other rhyme, and listed by kind in the report.
-    - Homophones: "tulang" / "'to lang", or a word with two meanings coming back in
-      another form, such as "suka" (vinegar) / "naisuka" (vomited).
+    - Homophones: spoken sound-alikes across different words ("tulang" / "'to lang", or English /
+      Taglish sound-alikes), plus roots with two meanings ("suka" vinegar / "naisuka" vomited).
+    - Holorhymes: full-clause or near full-line phonetic twins heard across neighbouring bars.
     - Mosaic rhymes: one word against several, such as "susmariya" / "bus, tamiya". Between
       neighbouring lines the vowel melody is enough: "nangangamusta" / "ka nang naroon sa".
     - Tense rhymes: verbs in the same tense ("tutulungan, tutulugan, tututukan") or one
       verb in two tenses ("madapa" / "madadapa").
+    - Alliteration: runs of 3+ nearby content words sharing a spoken initial onset.
   - *Time*: each syllable is linked to the earlier ones it answers.
-
-  Sounds follow Tagalog *tugma*: final consonants rhyme within their family (b, d, g, k, p, t or
-  m, n, ng). English is matched by spelling, so English-heavy verses are less accurate.
-  Double meanings come from a short list of roots in `rhyme_devices.py`, and verb roots from
-  `tagalog_verbs.py`; add words there when a song uses one that is missing.
 - **Timing**: online lyrics only say when each line starts, and often belong to a release that
   starts seconds earlier or later than your audio. `align_lyrics.py` isolates the vocals with
-  Demucs, then matches the text to them letter by letter. It lists any lines it is unsure
-  about, usually sung choruses. To correct a syllable by hand, edit its `start_sec` in the
+  Demucs (FP16 on CUDA), matches the text letter by letter, and attaches compact quantized
+  spoken-sound descriptors to every aligned syllable. It lists any lines it is unsure about,
+  usually sung choruses. To correct a syllable by hand, edit its `start_sec` in the
   `_rhymes.json` file. Without this step word times are only estimates.
 - **Licence note**: the alignment model (Meta MMS) is licensed for non-commercial use.
 

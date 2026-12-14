@@ -19,6 +19,9 @@ import heapq
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from typing import Any
+
+from audio_rhyme import AudioSyl, rime_sim, vowel_sim
 
 VOWEL_CLASS = {"e": "i", "o": "u"}
 CODA_FAMILY = {
@@ -54,6 +57,13 @@ COUPLET_BONUS = 0.5
 LOOSE_MIDLINE_PENALTY = 0.3
 ENCLITIC_PENALTY = 0.3
 
+# Audio-first cosine thresholds (empirically calibrated on unseen val artists: F1=0.926 rime, F1=0.955 vowel)
+AUDIO_RIME_REJECT = 0.62
+AUDIO_RIME_LOOSE = 0.70
+AUDIO_RIME_FAMILY = 0.80
+AUDIO_RIME_EXACT = 0.90
+AUDIO_MULTI_VOWEL = 0.70
+
 
 @dataclass(frozen=True)
 class Syllable:
@@ -62,6 +72,7 @@ class Syllable:
     index: int  # within its word
     vowel: str
     coda: str
+    audio: AudioSyl | None = field(default=None, compare=False, hash=False)
 
 
 @dataclass
@@ -120,8 +131,82 @@ def coda_match(a: str, b: str) -> float:
     return 0.4 if (fam_a in HARD) == (fam_b in HARD) else 0.0
 
 
+def _audio_coda_score(sim: float) -> float:
+    """Map spoken rime cosine similarity onto the 0..1.18 coda-match scale.
+
+    Calibrated so true spoken family rhymes (>=0.80) clear MIN_RHYME=1.5 even across
+    non-adjacent bars (0.6 + 0.92 = 1.52), while non-rhymes (<0.62) return 0.
+    """
+    if sim >= AUDIO_RIME_EXACT:
+        return 1.06 + 0.12 * min(1.0, (sim - AUDIO_RIME_EXACT) / 0.08)
+    if sim >= AUDIO_RIME_FAMILY:
+        return 0.92 + 0.14 * (sim - AUDIO_RIME_FAMILY) / (AUDIO_RIME_EXACT - AUDIO_RIME_FAMILY)
+    if sim >= AUDIO_RIME_LOOSE:
+        return 0.45 + 0.47 * (sim - AUDIO_RIME_LOOSE) / (AUDIO_RIME_FAMILY - AUDIO_RIME_LOOSE)
+    if sim >= AUDIO_RIME_REJECT:
+        return 0.45 * (sim - AUDIO_RIME_REJECT) / (AUDIO_RIME_LOOSE - AUDIO_RIME_REJECT)
+    return 0.0
+
+
+def _audio_similarity(a: Tail, b: Tail) -> tuple[float, int]:
+    """Audio-first tail similarity: hears bent vowels, English loans, and delivery emphasis."""
+    last_a, last_b = a.syllables[0], b.syllables[0]
+    aud_a, aud_b = last_a.audio, last_b.audio
+    assert aud_a is not None and aud_b is not None
+
+    r0 = rime_sim(aud_a, aud_b)
+    if r0 < AUDIO_RIME_REJECT:
+        return 0.0, 0
+
+    length = 1
+    for x, y in zip(a.syllables[1:], b.syllables[1:]):
+        if x.audio is not None and y.audio is not None:
+            if max(vowel_sim(x.audio, y.audio), rime_sim(x.audio, y.audio)) < AUDIO_MULTI_VOWEL:
+                break
+        elif _vowel(x) != _vowel(y):
+            break
+        length += 1
+
+    final = _audio_coda_score(r0)
+    counted = length
+    # Guard against common monotone 'a-a-a' vowel stretches when the ending itself is loose
+    if final < 0.4 and all(
+        (x.audio.heard_vowel if x.audio is not None else _vowel(x)) == "a"
+        for x in a.syllables[:length]
+    ):
+        counted = min(length, 2)
+
+    score = 0.6 * counted + final
+    if length >= 2:
+        x1, y1 = a.syllables[1], b.syllables[1]
+        if x1.audio is not None and y1.audio is not None:
+            score += 0.2 * max(0.0, rime_sim(x1.audio, y1.audio))
+        else:
+            score += 0.2 * coda_match(x1.coda, y1.coda)
+    elif a.needs_multi or b.needs_multi:
+        return 0.0, 0
+    elif aud_a.heard_coda == "open" and aud_b.heard_coda == "open":
+        # Open lone syllables are common mid-line; keep strong delivered open line-endings!
+        if not (a.ends_line and b.ends_line and r0 >= AUDIO_RIME_EXACT):
+            score -= 0.55
+
+    if a.ends_line and b.ends_line and 0 < abs(a.line - b.line) <= COUPLET_LINES and r0 >= AUDIO_RIME_LOOSE:
+        score += COUPLET_BONUS
+    elif not (a.ends_line or b.ends_line) and r0 < AUDIO_RIME_FAMILY and length < 3:
+        score -= LOOSE_MIDLINE_PENALTY
+
+    # Damp swallowed / whispered filler syllables so audible delivery pops cleanly
+    if min(aud_a.prominence, aud_b.prominence) < -1.15 and not (a.ends_line and b.ends_line):
+        score -= 0.25
+
+    return score, length
+
+
 def similarity(a: Tail, b: Tail) -> tuple[float, int]:
     """How strongly two tails rhyme, and over how many syllables."""
+    if a.syllables[0].audio is not None and b.syllables[0].audio is not None:
+        return _audio_similarity(a, b)
+
     length = 0
     for x, y in zip(a.syllables, b.syllables):
         if _vowel(x) != _vowel(y):

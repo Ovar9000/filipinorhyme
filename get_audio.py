@@ -169,6 +169,7 @@ def slice_lyrics_json(
                     "text": word["text"],
                     "letters": [None if t is None else round(t - offset, 3) for t in word["letters"]],
                     "end_sec": round(word["end_sec"] - offset, 3),
+                    **({"audio_syls": word["audio_syls"]} if word.get("audio_syls") is not None else {}),
                 }
                 for word in line["words"]
             ]

@@ -1,2 +1,3 @@
 Pillow>=10.1
+numpy>=1.24
 yt-dlp  # only needed for get_audio.py --query

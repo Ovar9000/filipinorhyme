@@ -45,6 +45,9 @@ PAST_ALPHA = 0.62
 UNSUNG_ALPHA = 0.5
 
 TAIL_SEC = 1.5  # hold after the last line when no duration is known
+ZOOM_DELAY_SEC = 0.25  # beat after the final syllable before zooming out
+ZOOM_OUT_SEC = 1.25  # smooth camera pull-back to show the whole verse
+ZOOM_HOLD_SEC = 2.6  # hold on the full highlighted overview
 PAD = 28  # room around a syllable for its overshoot and glyph overhang
 
 FONT_CANDIDATES = {
@@ -116,6 +119,12 @@ def _spring(elapsed: float) -> float:
 def _ease_out_back(u: float, overshoot: float) -> float:
     """0 -> 1, shooting past 1 before settling."""
     return 1 + (overshoot + 1) * (u - 1) ** 3 + overshoot * (u - 1) ** 2
+
+
+def _ease_in_out_cubic(u: float) -> float:
+    """0 -> 1 smooth camera ease for the outro zoom-out."""
+    u = max(0.0, min(1.0, u))
+    return 4 * u**3 if u < 0.5 else 1 - (-2 * u + 2) ** 3 / 2
 
 
 def _with_alpha(img: Image.Image, k: float) -> Image.Image:
@@ -250,6 +259,7 @@ class Renderer:
         image_path: Path | None = None,
         offset: float = 0.0,
         unit: int = 2,
+        outro_zoom: bool = True,
     ) -> None:
         raw_lines = data.get("lines", [])
         if not raw_lines:
@@ -288,17 +298,56 @@ class Renderer:
         self._build_rows(raw_lines)
 
         last_end = max(line.get("end_sec") or line["start_sec"] + TAIL_SEC for line in raw_lines)
-        self.duration = max(float(data.get("duration_sec") or 0.0), last_end)
+        last_piece = max((p for row in self.rows for p in row.pieces), key=lambda p: p.start)
+        last_settled = max(last_end, last_piece.start + self._landing_sec(last_piece))
+        self.outro_zoom = outro_zoom and len(self.rows) >= 2
+        self.zoom_start = last_settled + ZOOM_DELAY_SEC
+        base_duration = max(float(data.get("duration_sec") or 0.0), last_end)
+        self.clip_audio_end = base_duration
+        if self.outro_zoom:
+            self.duration = max(base_duration, self.zoom_start + ZOOM_OUT_SEC + ZOOM_HOLD_SEC)
+        else:
+            self.duration = base_duration
 
         body = self.bottom - self.header_h
         self.focus_y = self.header_h + (body - self.row_h) // 2
+        self.overview_scale, self.overview_left, self.overview_ys = self._compute_overview()
+        self._letter_fonts: dict[int, ImageFont.FreeTypeFont] = {}
+        self._overview_rows: dict[int, Image.Image] = {}
         fade_h = int(body * 0.16)
         self.fade_out = Image.linear_gradient("L").resize((self.width, fade_h))
         self.fade_in = self.fade_out.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
         self.header = self.bg.crop((0, 0, self.width, self.header_h))
         self._page: Image.Image | None = None
-        self._page_state: list[tuple] | None = None
+        self._page_state: tuple | None = None
         self._page_bytes = memoryview(b"")
+
+    def _compute_overview(self) -> tuple[float, float, list[float]]:
+        """Uniform scale, centered left margin, and y-positions so every row fits cleanly at once."""
+        margin_y = 28 * self.unit
+        avail_h = max(1, (self.bottom - self.header_h) - 2 * margin_y)
+        avail_w = max(1, self.right - self.left)
+        natural_h = sum(self.row_h + row.gap for row in self.rows) - (self.rows[-1].gap if self.rows else 0)
+        max_row_w = max((row.width for row in self.rows), default=1.0)
+        scale = min(1.0, avail_h / max(1.0, natural_h), avail_w / max(1.0, max_row_w))
+        total_h = natural_h * scale
+        y = self.header_h + margin_y + (avail_h - total_h) / 2
+        ys: list[float] = []
+        for row in self.rows:
+            ys.append(y)
+            y += (self.row_h + row.gap) * scale
+        # Center the scaled verse block horizontally (accounting for the left end-rhyme letter column)
+        letter_col = 54 * self.unit * max(0.65, scale)
+        block_w = max_row_w * scale + letter_col
+        canvas_w = self.right + 60 * self.unit if self.portrait is not None and self.bottom == self.height else self.width
+        overview_left = max(float(self.left), (canvas_w - block_w) / 2 + letter_col)
+        return scale, overview_left, ys
+
+    def _zoom_progress(self, t: float) -> float:
+        """0.0 during normal rolling, smoothly 0 -> 1 during the outro zoom-out."""
+        if not self.outro_zoom or t <= self.zoom_start:
+            return 0.0
+        return _ease_in_out_cubic((t - self.zoom_start) / ZOOM_OUT_SEC)
 
     def _build_rows(self, raw_lines: list[dict[str, Any]]) -> None:
         for raw in raw_lines:
@@ -426,29 +475,52 @@ class Renderer:
     def _layout(self, t: float) -> list[tuple[Row, float, float, float]]:
         """(row, top, scale, done) for each row on screen at time t.
 
-        `done` goes 0 -> 1 as a row hands over to the next one.
+        `done` goes 0 -> 1 as a row hands over to the next one. During the outro
+        zoom-out, every row smoothly interpolates into the full-verse overview.
         """
-        done = [_spring(t + ROLL_LEAD_SEC - nxt.start) for nxt in self.rows[1:]] + [0.0]
+        z = self._zoom_progress(t)
+        base_t = min(t, self.zoom_start) if z > 0.0 else t
+        done = [_spring(base_t + ROLL_LEAD_SEC - nxt.start) for nxt in self.rows[1:]] + [0.0]
         arrived = [1.0, *done[:-1]]
         scales = [SIDE_SCALE + (1 - SIDE_SCALE) * (a - d) for a, d in zip(arrived, done)]
         heights = [self.row_h * s + row.gap for s, row in zip(scales, self.rows)]
 
         y = self.focus_y - sum(d * h for d, h in zip(done, heights))
         placed = []
-        for row, height, scale, d in zip(self.rows, heights, scales, done):
-            if y + height + self.pad > self.header_h and y - self.pad < self.bottom:
-                placed.append((row, y, scale, d))
+        for idx, (row, height, scale, d) in enumerate(zip(self.rows, heights, scales, done)):
+            cur_y, cur_scale, cur_done = y, scale, d
+            if z > 0.0:
+                cur_y = y + (self.overview_ys[idx] - y) * z
+                cur_scale = scale + (self.overview_scale - scale) * z
+                # Fade all rows back to full brightness (done -> 0) as the overview opens
+                cur_done = d * (1.0 - z)
+                cur_h = self.row_h * cur_scale + row.gap * cur_scale
+            else:
+                cur_h = height
+            if cur_y + cur_h + self.pad > self.header_h and cur_y - self.pad < self.bottom:
+                placed.append((row, cur_y, cur_scale, cur_done))
             y += height
         return placed
 
-    def _paste_row(self, frame: Image.Image, row: Row, left: float, top: float, scale: float, done: float) -> None:
+    def _paste_row(
+        self, frame: Image.Image, row: Row, left: float, top: float, scale: float, done: float, zoom: float = 0.0
+    ) -> None:
         """Paste the row's bitmap, whose top left corner is at (left, top)."""
         resting = "past" if done > 0.998 else "next" if done == 0 else None
         finished = row.settled_count == len(row.pieces)
-        if abs(scale - 1) < 0.002:
+        if zoom >= 0.999 and finished:
+            # High-quality cached Lanczos bitmap for the final zoomed-out overview hold
+            cached = self._overview_rows.get(id(row))
+            if cached is None:
+                size = (max(1, round(row.settled.width * scale)), max(1, round(row.settled.height * scale)))
+                cached = row.settled if size == row.settled.size else row.settled.resize(size, Image.Resampling.LANCZOS)
+                self._overview_rows[id(row)] = cached
+            frame.paste(cached, (round(left), round(top)), cached)
+        elif abs(scale - 1) < 0.002 and done <= 0.002:
             frame.paste(row.settled, (round(left), round(top)), row.settled)
         elif (
-            abs(scale - SIDE_SCALE) < 0.001
+            zoom == 0.0
+            and abs(scale - SIDE_SCALE) < 0.001
             and resting
             and (finished if resting == "past" else row.settled_count == 0)
         ):
@@ -464,22 +536,26 @@ class Renderer:
             x0, y0 = math.ceil(left), math.ceil(top)
             skip_x, skip_y = (x0 - left) / scale, (y0 - top) / scale
             width, height = row.settled.size
-            size = int((width - skip_x) * scale), int((height - skip_y) * scale)
+            size = (max(1, int((width - skip_x) * scale)), max(1, int((height - skip_y) * scale)))
             box = (skip_x, skip_y, skip_x + size[0] / scale, skip_y + size[1] / scale)
             moving = row.settled.resize(size, Image.Resampling.BICUBIC, box=box)
             moving = _with_alpha(moving, 1 - (1 - PAST_ALPHA) * min(1.0, done))
             frame.paste(moving, (x0, y0), moving)
 
+    def _row_left(self, zoom: float) -> float:
+        return self.left + (self.overview_left - self.left) * zoom
+
     def _draw_row(
-        self, frame: Image.Image, t: float, row: Row, y: float, scale: float, done: float
+        self, frame: Image.Image, t: float, row: Row, y: float, scale: float, done: float, zoom: float = 0.0
     ) -> None:
         if t < row.start and not self.prewritten:
             return
         # Top left of the row's bitmap, whose padding shrinks with it
-        left, top = self.left - self.pad * scale, y - self.pad * scale
-        self._paste_row(frame, row, left, top, scale, done)
+        anchor_x = self._row_left(zoom)
+        left, top = anchor_x - self.pad * scale, y - self.pad * scale
+        self._paste_row(frame, row, left, top, scale, done, zoom=zoom)
         if row.scheme:
-            self._draw_letter(frame, row, y, scale, t)
+            self._draw_letter(frame, row, y, scale, t, zoom=zoom)
 
     def _draw_landing(self, frame: Image.Image, t: float, row: Row, y: float, scale: float) -> None:
         """Draw the syllables being rapped right now over their row."""
@@ -515,15 +591,29 @@ class Renderer:
         ending = next(p for p in reversed(row.pieces) if p.ends_line)
         return max(0.0, min(1.0, (t - ending.start) / LETTER_SEC))
 
-    def _draw_letter(self, frame: Image.Image, row: Row, y: float, scale: float, t: float) -> None:
+    def _letter_font_at(self, scale: float) -> ImageFont.FreeTypeFont:
+        px = max(12 * self.unit, round(34 * self.unit * min(1.0, scale)))
+        if px == 34 * self.unit:
+            return self.letter_font
+        if px not in self._letter_fonts:
+            self._letter_fonts[px] = _load_font(px, "bold")
+        return self._letter_fonts[px]
+
+    def _draw_letter(
+        self, frame: Image.Image, row: Row, y: float, scale: float, t: float, zoom: float = 0.0
+    ) -> None:
         """The line's end-rhyme letter, which fades in when the line is finished."""
         shown = self._letter_strength(row, t)
         if shown > 0:
+            font = self._letter_font_at(scale) if zoom > 0.0 else self.letter_font
+            # Slightly richer contrast in the zoomed-out overview so the A/B/C scheme pops
+            strength = (0.45 + 0.18 * zoom) * shown
+            offset_x = 46 * self.unit * (1.0 - 0.35 * zoom * (1.0 - scale))
             ImageDraw.Draw(frame).text(
-                (self.left - 46 * self.unit, y + self.row_h * scale / 2),
+                (self._row_left(zoom) - offset_x, y + self.row_h * scale / 2),
                 row.scheme,
-                font=self.letter_font,
-                fill=self._mix(0.45 * shown),
+                font=font,
+                fill=self._mix(strength),
                 anchor="mm",
             )
 
@@ -574,18 +664,24 @@ class Renderer:
                 self._settle(row, t)
 
         # Most of the time only one syllable is changing: keep the rest of the page
-        state = [
-            (id(row), y, scale, done, row.settled_count, self._letter_strength(row, t))
-            for row, y, scale, done in rows
-        ]
+        zoom = self._zoom_progress(t)
+        state = (
+            round(zoom, 4),
+            tuple(
+                (id(row), round(y, 2), round(scale, 4), round(done, 4), row.settled_count, round(self._letter_strength(row, t), 3))
+                for row, y, scale, done in rows
+            ),
+        )
         if state != self._page_state:
-            self._page, self._page_state = self._draw_page(t, rows), state
+            self._page, self._page_state = self._draw_page(t, rows, zoom=zoom), state
 
         landing = [
             (row, y, scale)
             for row, y, scale, _ in rows
             if row.settled_count < len(row.pieces) and row.pieces[row.settled_count].start <= t
         ]
+        if not landing:
+            return self._page.crop((0, 0, self.width, 1)), 0
         top = max(0, int(min((y for _, y, _ in landing), default=0)) - self.pad)
         bottom = int(max((y for _, y, _ in landing), default=0)) + self.row_h + 2 * self.pad
         band = self._page.crop((0, top, self.width, min(bottom, self.height)))
@@ -593,15 +689,21 @@ class Renderer:
             self._draw_landing(band, t, row, y - top, scale)
         return band, top
 
-    def _draw_page(self, t: float, rows: list[tuple[Row, float, float, float]]) -> Image.Image:
+    def _draw_page(
+        self, t: float, rows: list[tuple[Row, float, float, float]], zoom: float = 0.0
+    ) -> Image.Image:
         """Everything except the syllables being rapped."""
         page = self.bg.copy()
         for row, y, scale, done in rows:
-            self._draw_row(page, t, row, y, scale, done)
-        fade_h = self.fade_in.height
-        for top, fade in ((self.header_h, self.fade_in), (self.bottom - fade_h, self.fade_out)):
-            box = (0, top, self.width, top + fade_h)
-            page.paste(self.bg.crop(box), box, fade)
+            self._draw_row(page, t, row, y, scale, done, zoom=zoom)
+        # Smoothly dissolve the top/bottom scroll vignette as the camera pulls out to full view
+        fade_strength = max(0.0, 1.0 - zoom * 1.25)
+        if fade_strength > 0.01:
+            fade_h = self.fade_in.height
+            for top, fade in ((self.header_h, self.fade_in), (self.bottom - fade_h, self.fade_out)):
+                box = (0, top, self.width, top + fade_h)
+                mask = fade if fade_strength >= 0.999 else fade.point([int(v * fade_strength) for v in range(256)])
+                page.paste(self.bg.crop(box), box, mask)
         page.paste(self.header, (0, 0))
         if self.bottom < self.height:
             rest = (0, self.bottom, self.width, self.height)
@@ -642,8 +744,11 @@ def render_video(
     cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24"]
     cmd += ["-s", f"{renderer.width}x{renderer.height}", "-r", str(fps), "-i", "-"]
     if audio_path:
-        cmd += ["-i", str(audio_path), "-c:a", "aac", "-b:a", "192k", "-shortest"]
-        cmd += ["-af", f"afade=t=out:st={max(0.0, renderer.duration - 0.5):.3f}:d=0.5"]
+        fade_end = min(renderer.clip_audio_end, renderer.duration)
+        fade_st = max(0.0, fade_end - 0.8)
+        cmd += ["-i", str(audio_path), "-c:a", "aac", "-b:a", "192k"]
+        cmd += ["-af", f"afade=t=out:st={fade_st:.3f}:d=0.8,apad=whole_dur={renderer.duration:.3f}"]
+        cmd += ["-t", f"{renderer.duration:.3f}"]
     # Without these tags players guess the color standard, and the palette shifts
     tags = "setparams=color_primaries=bt709:color_trc=bt709"
     cmd += ["-vf", f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,{tags}"]
@@ -716,6 +821,11 @@ def main() -> int:
         default="auto",
         help="Video encoder: an NVIDIA GPU when there is one (default), or force either",
     )
+    parser.add_argument(
+        "--no-zoom",
+        action="store_true",
+        help="Skip the outro zoom-out overview at the end of the verse",
+    )
     parser.add_argument("--out", type=Path, help="Output MP4 path")
     args = parser.parse_args()
 
@@ -739,6 +849,7 @@ def main() -> int:
             font_size=args.font_size,
             offset=args.offset,
             unit=2 if args.resolution == "4k" else 1,
+            outro_zoom=not args.no_zoom,
         )
     except (RuntimeError, ValueError, FileNotFoundError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

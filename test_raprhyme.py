@@ -38,6 +38,8 @@ def syllables(line):
         ("baby", ["ba", "by"]),
         ("my", ["my"]),
         ("ako'y", ["a", "ko'y"]),
+        ("bumiyahe", ["bu", "mi", "ya", "he"]),  # Tagalog spoken final e
+        ("kain", ["ka", "in"]),  # Tagalog ai hiatus
     ],
 )
 def test_syllabify(word, expected):
@@ -363,3 +365,176 @@ def test_tense_rhymes():
     same_tense = wordplay("tense", "tutulungan, tutulugan, tututukan")
     assert same_tense == [("tu-tu-lu-ngan", "tu-tu-lu-gan"), ("tu-tu-lu-gan", "tu-tu-tu-kan")]
     assert wordplay("tense", "hanggang madapa", "madadapa ka") == [("ma-da-pa", "ma-da-da-pa")]
+
+
+def _unit_vec(seed: int, dim: int):
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    v = rng.standard_normal(dim).astype(np.float32)
+    return v / np.linalg.norm(v)
+
+
+def _make_audio_syl(rime_seed: int, vowel_seed: int, onset_seed: int, hv: str = "a", hc: str = "stop", prom: float = 0.2):
+    from audio_rhyme import AudioSyl, encode_audio_syl
+
+    return encode_audio_syl(
+        AudioSyl(
+            rime=_unit_vec(rime_seed, 64),
+            vowel=_unit_vec(vowel_seed, 32),
+            onset=_unit_vec(onset_seed, 32),
+            heard_vowel=hv,
+            heard_coda=hc,
+            coda_fine=hc,
+            v_conf=0.95,
+            c_conf=0.95,
+            prominence=prom,
+        )
+    )
+
+
+def test_audio_syl_quantization_preserves_cosine_similarity():
+    from audio_rhyme import AudioSyl, decode_audio_syl, encode_audio_syl, rime_sim
+
+    a = AudioSyl(_unit_vec(1, 64), _unit_vec(2, 32), _unit_vec(3, 32), "a", "stop", "stop", 0.9, 0.9, 0.3)
+    b = AudioSyl(_unit_vec(1, 64) * 0.8 + _unit_vec(9, 64) * 0.6, _unit_vec(2, 32), _unit_vec(4, 32), "a", "stop", "stop", 0.9, 0.9, 0.1)
+    import numpy as np
+    b = AudioSyl(b.rime / np.linalg.norm(b.rime), b.vowel, b.onset, "a", "stop", "stop", 0.9, 0.9, 0.1)
+
+    orig = rime_sim(a, b)
+    dec_a = decode_audio_syl(encode_audio_syl(a))
+    dec_b = decode_audio_syl(encode_audio_syl(b))
+    assert rime_sim(dec_a, dec_b) == pytest.approx(orig, abs=0.005)
+
+
+def test_audio_first_discovers_bent_rhyme_and_rejects_spelling_mismatch():
+    # Line 1 ends in "love" (English spelling -ove), Line 2 ends in "alab" (Tagalog -ab):
+    # Audio says they share the EXACT same spoken rime (seed=10), while Line 3 "buhay" has a distinct rime (seed=99).
+    payload = {
+        "artist": "Test",
+        "track": "AudioDemo",
+        "lines": [
+            {
+                "start_sec": 0.0, "end_sec": 2.0, "text": "puso ko love",
+                "words": [
+                    {"text": "puso", "letters": [0.0, 0.1, 0.2, 0.3], "end_sec": 0.4,
+                     "audio_syls": [_make_audio_syl(20, 21, 22, "u", "open"), _make_audio_syl(23, 24, 25, "u", "open")]},
+                    {"text": "ko", "letters": [0.5, 0.6], "end_sec": 0.7,
+                     "audio_syls": [_make_audio_syl(26, 24, 27, "u", "open")]},
+                    {"text": "love", "letters": [1.0, 1.1, 1.2, 1.3], "end_sec": 1.4,
+                     "audio_syls": [_make_audio_syl(10, 11, 30, "a", "stop")]},
+                ],
+            },
+            {
+                "start_sec": 2.0, "end_sec": 4.0, "text": "parang alab",
+                "words": [
+                    {"text": "parang", "letters": [2.0, 2.1, 2.2, 2.3, 2.4, 2.5], "end_sec": 2.6,
+                     "audio_syls": [_make_audio_syl(40, 41, 42, "a", "open"), _make_audio_syl(43, 41, 44, "a", "nasal")]},
+                    {"text": "alab", "letters": [3.0, 3.1, 3.2, 3.3], "end_sec": 3.4,
+                     "audio_syls": [_make_audio_syl(45, 41, 46, "a", "open"), _make_audio_syl(10, 11, 31, "a", "stop")]},
+                ],
+            },
+            {
+                "start_sec": 4.0, "end_sec": 6.0, "text": "sa buhay",
+                "words": [
+                    {"text": "sa", "letters": [4.0, 4.1], "end_sec": 4.2,
+                     "audio_syls": [_make_audio_syl(50, 41, 51, "a", "open")]},
+                    {"text": "buhay", "letters": [4.5, 4.6, 4.7, 4.8, 4.9], "end_sec": 5.0,
+                     "audio_syls": [_make_audio_syl(52, 24, 53, "u", "open"), _make_audio_syl(99, 98, 97, "a", "glide")]},
+                ],
+            },
+        ],
+    }
+    res = analyze_rhymes(payload)
+    assert res["rhymes"]["mode"] == "audio"
+    assert res["rhymes"]["end_scheme"] == ["A", "A", None]
+    # "love" and "alab" share the same consensus highlight color!
+    love_color = res["lines"][0]["tokens"][-1]["syllables"][-1]["color"]
+    alab_color = res["lines"][1]["tokens"][-1]["syllables"][-1]["color"]
+    assert love_color is not None and love_color == alab_color
+
+
+def test_audio_homophone_and_alliteration_detection():
+    # Two lines with spoken homophone ("sign ko" ~ "sain ko" on rime+onset) and 3-word spoken alliteration (onset=77)
+    payload = {
+        "artist": "Test",
+        "track": "WordplayAudio",
+        "lines": [
+            {
+                "start_sec": 0.0, "end_sec": 2.0, "text": "bawat bala buga sign mo",
+                "words": [
+                    {"text": "bawat", "letters": [0.0]*5, "end_sec": 0.3,
+                     "audio_syls": [_make_audio_syl(1, 2, 77), _make_audio_syl(3, 4, 5)]},
+                    {"text": "bala", "letters": [0.4]*4, "end_sec": 0.7,
+                     "audio_syls": [_make_audio_syl(6, 7, 77), _make_audio_syl(8, 9, 10)]},
+                    {"text": "buga", "letters": [0.8]*4, "end_sec": 1.1,
+                     "audio_syls": [_make_audio_syl(11, 12, 77), _make_audio_syl(13, 14, 15)]},
+                    {"text": "sign", "letters": [1.2]*4, "end_sec": 1.5,
+                     "audio_syls": [_make_audio_syl(200, 201, 202, "a", "nasal")]},
+                    {"text": "mo", "letters": [1.6]*2, "end_sec": 1.8,
+                     "audio_syls": [_make_audio_syl(210, 211, 212, "u", "open")]},
+                ],
+            },
+            {
+                "start_sec": 2.0, "end_sec": 4.0, "text": "ang sain ko",
+                "words": [
+                    {"text": "ang", "letters": [2.0]*3, "end_sec": 2.2,
+                     "audio_syls": [_make_audio_syl(31, 32, 33)]},
+                    {"text": "sain", "letters": [2.3]*4, "end_sec": 2.7,
+                     "audio_syls": [_make_audio_syl(200, 201, 202, "a", "nasal"), _make_audio_syl(210, 211, 212, "u", "open")]},
+                    {"text": "ko", "letters": [2.8]*2, "end_sec": 3.0,
+                     "audio_syls": [_make_audio_syl(41, 42, 43)]},
+                ],
+            },
+        ],
+    }
+    res = analyze_rhymes(payload)
+    kinds = {w["kind"] for w in res["rhymes"]["wordplay"]}
+    assert "alliteration" in kinds
+    assert "homophone" in kinds
+
+
+def test_slice_lyrics_preserves_audio_syls(tmp_path):
+    src = tmp_path / "song.json"
+    data = {
+        "aligned": True,
+        "duration_sec": 6.0,
+        "lines": [
+            {
+                "start_sec": 1.0, "end_sec": 2.0, "text": "isa",
+                "words": [{"text": "isa", "letters": [1.0, 1.2, 1.4], "end_sec": 2.0,
+                           "audio_syls": [_make_audio_syl(1, 2, 3), _make_audio_syl(4, 5, 6)]}],
+            }
+        ],
+    }
+    src.write_text(json.dumps(data))
+    clip = slice_lyrics_json(src, tmp_path / "clip.json", start=0.5, end=3.0)
+    assert len(clip["lines"][0]["words"][0]["audio_syls"]) == 2
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+def test_outro_zoom_shows_every_row_at_full_brightness(vertical):
+    lines = [f"linya numero {i} hanggang dulo" for i in range(16)]
+    data = analyze_rhymes(make_lyrics(*lines, seconds=1.5))
+    renderer = Renderer(data, vertical=vertical, unit=1)
+    assert renderer.outro_zoom and renderer.duration > renderer.zoom_start
+    # At the end of the video, every row fits inside [header_h, bottom] at uniform scale & full brightness
+    end_t = renderer.duration - 0.1
+    placed = renderer._layout(end_t)
+    assert len(placed) == len(renderer.rows)
+    for row, y, scale, done in placed:
+        assert y >= renderer.header_h
+        assert y + renderer.row_h * scale <= renderer.bottom
+        assert scale == pytest.approx(renderer.overview_scale, abs=0.005)
+        assert done == pytest.approx(0.0, abs=0.005)
+    # Raw chunks match drawn frame byte-for-byte during zoom-out & hold
+    for t in (renderer.zoom_start + 0.5, end_t):
+        assert b"".join(renderer.frame_chunks(t)) == renderer.frame(t).tobytes()
+
+
+def test_outro_zoom_can_be_disabled():
+    data = analyze_rhymes(make_lyrics("isa dalawa", "tatlo apat"))
+    with_zoom = Renderer(data, unit=1, outro_zoom=True)
+    no_zoom = Renderer(data, unit=1, outro_zoom=False)
+    assert with_zoom.duration > no_zoom.duration
+    assert no_zoom._zoom_progress(no_zoom.duration) == 0.0
